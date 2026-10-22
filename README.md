@@ -17,7 +17,8 @@ interoperability can finally liberate your computing experience.
 
 ## Changes in this fork
 
-This fork tracks FreeRDP upstream (synced up to `ea41cb5d4`) and adds the changes
+This fork tracks FreeRDP upstream (synced up to `77a9ad37f`, i.e. 3.32.3-dev0 after
+the 3.32.2 release) and adds the changes
 below. They live in the Android client unless stated otherwise.
 
 ### Native touch input (MS-RDPEI)

@@ -183,10 +183,12 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 
 				WLog_Print(sdl->getWLog(), WLOG_TRACE, "got event %s [0x%08" PRIx32 "]",
 				           sdl::utils::toString(windowEvent.type).c_str(), windowEvent.type);
-				if (sdl->shallAbort(true))
+				/* The connection dialog paints on window events, so let it see them even
+				 * after the session is gone: it may still show an error message. */
+				if (sdl->getDialog().handleEvent(windowEvent))
 					continue;
 
-				if (sdl->getDialog().handleEvent(windowEvent))
+				if (sdl->shallAbort(true))
 					continue;
 
 				if (!sdl->handleEvent(windowEvent))
@@ -294,6 +296,14 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 						if (!sdl->setCursor(static_cast<rdpPointer*>(windowEvent.user.data1)))
 							throw ErrorMsg{ -1, windowEvent.type, "sdl->setCursor" };
 						break;
+					case SDL_EVENT_USER_RAIL_MOVE:
+					{
+						const auto id = static_cast<uint32_t>(
+						    reinterpret_cast<uintptr_t>(windowEvent.user.data1));
+						const auto moveType = static_cast<uint16_t>(windowEvent.user.code);
+						sdl->getRailChannelContext().handleLocalMoveRequested(id, moveType);
+					}
+					break;
 					case SDL_EVENT_USER_QUIT:
 					default:
 						break;

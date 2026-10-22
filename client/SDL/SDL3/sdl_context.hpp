@@ -20,6 +20,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <vector>
 #include <mutex>
@@ -37,10 +38,9 @@
 #include "sdl_disp.hpp"
 #include "sdl_clip.hpp"
 #include "sdl_input.hpp"
+#include "sdl_rail.hpp"
 
 #include "dialogs/sdl_connection_dialog_wrapper.hpp"
-
-class SdlAadAuthHelper;
 
 class SdlContext
 {
@@ -131,6 +131,7 @@ class SdlContext
 	[[nodiscard]] sdlDispContext& getDisplayChannelContext();
 	[[nodiscard]] sdlInput& getInputChannelContext();
 	[[nodiscard]] sdlClip& getClipboardChannelContext();
+	[[nodiscard]] SdlRail& getRailChannelContext();
 
 	[[nodiscard]] SdlConnectionDialogWrapper& getDialog();
 
@@ -158,8 +159,6 @@ class SdlContext
 
 	[[nodiscard]] bool credentialsRead() const;
 	void setCredentialsRead();
-
-	[[nodiscard]] std::shared_ptr<SdlAadAuthHelper>& getAadAuthHelper();
 
   private:
 	[[nodiscard]] bool resizeToScale(SdlWindow* window);
@@ -238,6 +237,7 @@ class SdlContext
 	sdlDispContext _disp;
 	sdlInput _input;
 	sdlClip _clip;
+	SdlRail _rail;
 
 	SdlConnectionDialogWrapper _dialog;
 
@@ -250,7 +250,7 @@ class SdlContext
 	WinPREvent _windowsCreatedEvent;
 	std::thread _thread;
 	std::vector<COMMAND_LINE_ARGUMENT_A> _args;
+	std::optional<bool> _connectionDialog;
 	std::vector<rdpPointer*> _valid_pointers;
 	bool _credentialsRead = false;
-	std::shared_ptr<SdlAadAuthHelper> _aadAuthHelper;
 };

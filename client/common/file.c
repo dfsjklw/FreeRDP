@@ -973,9 +973,15 @@ BOOL freerdp_client_parse_rdp_file_buffer_ex(rdpFile* file, const BYTE* buffer, 
 
 	if ((buffer[0] == BOM_UTF16_LE[0]) && (buffer[1] == BOM_UTF16_LE[1]))
 	{
-		LPCWSTR uc = WINPR_PACKED_ALIGN_CAST(LPCWSTR, (&buffer[2]));
-		const size_t charlen = size / sizeof(WCHAR) - 1;
+		/* algignment unknown, so create a copy. */
+		const size_t nobomsize = size - 2;
+		WCHAR* uc = calloc(nobomsize + 2, 1);
+		if (!uc)
+			return FALSE;
+		memcpy(uc, &buffer[2], nobomsize);
+		const size_t charlen = nobomsize / sizeof(WCHAR);
 		copy = ConvertWCharNToUtf8Alloc(uc, charlen, &size);
+		winpr_znfree(uc, nobomsize);
 		if (!copy)
 		{
 			WLog_ERR(TAG, "Failed to convert RDP file from UCS2 to UTF8");
@@ -1174,8 +1180,10 @@ BOOL freerdp_client_populate_rdp_file_from_settings(rdpFile* file, const rdpSett
 	    UINT32, freerdp_settings_get_bool(settings, FreeRDP_ConsoleSession));
 	file->NegotiateSecurityLayer = WINPR_ASSERTING_INT_CAST(
 	    UINT32, freerdp_settings_get_bool(settings, FreeRDP_NegotiateSecurityLayer));
-	file->EnableCredSSPSupport =
-	    WINPR_ASSERTING_INT_CAST(UINT32, freerdp_settings_get_bool(settings, FreeRDP_NlaSecurity));
+
+	const BOOL nla = freerdp_settings_get_bool(settings, FreeRDP_NlaSecurity) ||
+	                 freerdp_settings_get_bool(settings, FreeRDP_ExtSecurity);
+	file->EnableCredSSPSupport = WINPR_ASSERTING_INT_CAST(UINT32, nla);
 	file->EnableRdsAadAuth =
 	    WINPR_ASSERTING_INT_CAST(UINT32, freerdp_settings_get_bool(settings, FreeRDP_AadSecurity));
 
@@ -1188,6 +1196,7 @@ BOOL freerdp_client_populate_rdp_file_from_settings(rdpFile* file, const rdpSett
 	file->ConnectionType = freerdp_settings_get_uint32(settings, FreeRDP_ConnectionType);
 
 	file->ScreenModeId = freerdp_settings_get_bool(settings, FreeRDP_Fullscreen) ? 2 : 1;
+	file->SmartSizing = freerdp_settings_get_bool(settings, FreeRDP_SmartSizing) ? 1 : 0;
 
 	LoadBalanceInfoLength = freerdp_settings_get_uint32(settings, FreeRDP_LoadBalanceInfoLength);
 	if (LoadBalanceInfoLength > 0)
@@ -1977,6 +1986,9 @@ BOOL freerdp_client_populate_settings_from_rdp_file_unchecked(const rdpFile* fil
 	if (~file->EnableCredSSPSupport)
 	{
 		if (!freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity,
+		                               file->EnableCredSSPSupport != 0))
+			return FALSE;
+		if (!freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity,
 		                               file->EnableCredSSPSupport != 0))
 			return FALSE;
 	}

@@ -29,6 +29,7 @@ set(${MODULE_PREFIX}_TESTS
     TestStreamPool.c
     TestMessageQueue.c
     TestMessagePipe.c
+    TestI18n.c
 )
 
 if(WITH_WINPR_JSON)
@@ -41,7 +42,7 @@ endif()
 
 create_test_sourcelist(${MODULE_PREFIX}_SRCS ${${MODULE_PREFIX}_DRIVER} ${${MODULE_PREFIX}_TESTS})
 
-set(FUZZERS TestFuzzCredSSP_Asn1.c)
+set(FUZZERS TestFuzzCredSSP_Asn1.c TestFuzzImage.c)
 
 add_compile_definitions(TEST_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}")
 add_compile_definitions(TEST_BINARY_PATH="${CMAKE_CURRENT_BINARY_DIR}")
@@ -58,7 +59,7 @@ set_target_properties(${MODULE_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TEST
 
 foreach(test ${${MODULE_PREFIX}_TESTS})
   get_filename_component(TestName ${test} NAME_WE)
-  add_test(${TestName} ${TESTING_OUTPUT_DIRECTORY}/${MODULE_NAME} ${TestName})
+  add_test(NAME ${TestName} COMMAND ${MODULE_NAME} ${TestName})
 endforeach()
 
 set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "WinPR/Test")

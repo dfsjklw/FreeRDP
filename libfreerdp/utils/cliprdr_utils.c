@@ -120,7 +120,7 @@ static BOOL contains_dotdot(const WCHAR* path, size_t path_length)
 	const WCHAR* tst = path;
 	do
 	{
-		tst = winpr_wcsnchr(tst, tstlen, '.');
+		tst = winpr_wcsnchr(tst, tstlen, winpr_wchar_ToLE('.'));
 		if (!tst)
 			return FALSE;
 		const size_t diff = WINPR_ASSERTING_INT_CAST(size_t, tst - path);
@@ -128,7 +128,11 @@ static BOOL contains_dotdot(const WCHAR* path, size_t path_length)
 		if (tstlen < 2)
 			return FALSE;
 		if (tst[1] != '.')
+		{
+			tst++;
+			tstlen--;
 			continue;
+		}
 
 		/* Filter .. sequences in file or directory names */
 		if ((tst == path) || (*(tst - 1) == L'/') || (*(tst - 1) == L'\\'))

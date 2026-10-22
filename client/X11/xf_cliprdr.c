@@ -144,6 +144,7 @@ struct xf_clipboard
 };
 
 static const char mime_text_plain[] = "text/plain";
+static const char mime_text_utf8[] = "text/plain;charset=utf-8";
 static const char mime_uri_list[] = "text/uri-list";
 static const char mime_html[] = "text/html";
 static const char* mime_bitmap[] = { "image/bmp", "image/x-bmp", "image/x-MS-bmp",
@@ -419,7 +420,7 @@ static const xfCliprdrFormat* xf_cliprdr_get_client_available_format_by_id(xfCli
 	{
 		const xfCliprdrFormat* format = &(clipboard->clientFormats[index]);
 
-		if (!xf_cliprdr_is_atom_available(clipboard, format->atom))
+		if (!xf_cliprdr_is_atom_available(clipboard, format->atom) && (formatId != CF_RAW))
 			continue;
 
 		if (fetchImage && format->isImage)
@@ -566,7 +567,7 @@ static wStream* xf_cliprdr_serialize_server_format_list(xfClipboard* clipboard)
 
 		DEBUG_CLIPRDR("server announced 0x%08" PRIx32 " [%s][%s]", format->formatId,
 		              ClipboardGetFormatIdString(format->formatId), format->formatName);
-		if (!Stream_EnsureRemainingCapacity(s, sizeof(UINT32) + name_length + 1))
+		if (!Stream_EnsureRemainingCapacity(s, sizeof(UINT32) + name_length + 1ull))
 		{
 			WLog_Print(clipboard->log, WLOG_ERROR, "failed to expand serialized format list");
 			goto error;
@@ -2722,7 +2723,7 @@ xfClipboard* xf_clipboard_new(xfContext* xfc, BOOL relieveFilenameRestriction)
 	clientFormat = &clipboard->clientFormats[n++];
 	clientFormat->atom = Logging_XInternAtom(clipboard->log, xfc->display, "UTF8_STRING", False);
 	clientFormat->formatToRequest = CF_UNICODETEXT;
-	clientFormat->localFormat = ClipboardGetFormatId(xfc->clipboard->system, mime_text_plain);
+	clientFormat->localFormat = ClipboardGetFormatId(xfc->clipboard->system, mime_text_utf8);
 
 	clientFormat = &clipboard->clientFormats[n++];
 	clientFormat->atom = XA_STRING;

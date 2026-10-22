@@ -1002,6 +1002,10 @@ static BOOL nego_read_request_token_or_cookie(rdpNego* nego, wStream* s)
 
 		if (strnlen(str, len) == len)
 		{
+			/* the token should not be multiline. */
+			if (winpr_strnstr(str, "\n", len) || winpr_strnstr(str, "\r", len))
+				return FALSE;
+
 			if (isToken)
 				result = nego_set_routing_token(nego, str, (UINT32)len);
 			else
@@ -1670,6 +1674,8 @@ fail:
 					return FALSE;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, FALSE))
 					return FALSE;
+				if (!freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, FALSE))
+					return FALSE;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, TRUE))
 					return FALSE;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_UseRdpSecurityLayer, TRUE))
@@ -1714,6 +1720,8 @@ fail:
 					return FALSE;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, FALSE))
 					return FALSE;
+				if (!freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, FALSE))
+					return FALSE;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_RdstlsSecurity, FALSE))
 					return FALSE;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, FALSE))
@@ -1730,6 +1738,8 @@ fail:
 					return FALSE;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, TRUE))
 					return FALSE;
+				if (!freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, TRUE))
+					return FALSE;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_RdstlsSecurity, FALSE))
 					return FALSE;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, FALSE))
@@ -1745,6 +1755,8 @@ fail:
 				if (!freerdp_settings_set_bool(settings, FreeRDP_TlsSecurity, TRUE))
 					return FALSE;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, FALSE))
+					return FALSE;
+				if (!freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, FALSE))
 					return FALSE;
 				if (!freerdp_settings_set_bool(settings, FreeRDP_RdstlsSecurity, TRUE))
 					return FALSE;

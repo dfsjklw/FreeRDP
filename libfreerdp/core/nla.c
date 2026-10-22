@@ -43,6 +43,7 @@
 #include <winpr/debug.h>
 #include <winpr/asn1.h>
 #include <winpr/secapi.h>
+#include <winpr/nt.h>
 
 #include "../crypto/tls.h"
 #include "nego.h"
@@ -628,6 +629,34 @@ static int nla_client_recv_early_user_auth(rdpNla* nla)
 }
 
 WINPR_ATTR_NODISCARD
+static BOOL nla_send_early_user_auth(rdpNla* nla, BOOL success)
+{
+	WINPR_ASSERT(nla);
+
+	BOOL rc = FALSE;
+
+	WINPR_ASSERT(nla);
+
+	WLog_DBG(TAG, "----->> sending %s", success ? "AUTHZ_SUCCESS" : "AUTHZ_ACCESS_DENIED");
+	wStream* s = Stream_New(nullptr, 32);
+	if (!s)
+		goto fail;
+	if (success)
+		Stream_Write_UINT32(s, AUTHZ_SUCCESS);
+	else
+		Stream_Write_UINT32(s, AUTHZ_ACCESS_DENIED);
+	Stream_SealLength(s);
+	WLog_DBG(TAG, "[%" PRIuz " bytes]", Stream_Length(s));
+	if (transport_write(nla->transport, s) < 0)
+		goto fail;
+	rc = TRUE;
+
+fail:
+	Stream_Free(s, TRUE);
+	return rc;
+}
+
+WINPR_ATTR_NODISCARD
 static int nla_client_recv(rdpNla* nla)
 {
 	WINPR_ASSERT(nla);
@@ -795,7 +824,7 @@ static int nla_server_authenticate(rdpNla* nla)
 	                                      ASC_REQ_CONNECTION | ASC_REQ_USE_SESSION_KEY |
 	                                      ASC_REQ_SEQUENCE_DETECT | ASC_REQ_EXTENDED_ERROR);
 
-	/* Client is starting, here es the state machine:
+	/* Client is starting, here is the state machine:
 	 *
 	 *  -- NLA_STATE_INITIAL	--> NLA_STATE_INITIAL
 	 * ----->> sending...
@@ -918,6 +947,11 @@ static int nla_server_authenticate(rdpNla* nla)
 	/* Receive encrypted credentials */
 	if (!nla_server_recv_credentials(nla))
 		ret = -1;
+	else if (nla->earlyUserAuth)
+	{
+		if (!nla_send_early_user_auth(nla, ret == 1))
+			goto fail;
+	}
 
 fail:
 	nla_buffer_free(nla);
@@ -1581,7 +1615,7 @@ static BOOL nla_write_KERB_TICKET_LOGON(wStream* s, const KERB_TICKET_LOGON* tic
 {
 	WINPR_ASSERT(ticket);
 
-	if (!Stream_EnsureRemainingCapacity(s, (4ULL * 4) + 16ULL + ticket->ServiceTicketLength +
+	if (!Stream_EnsureRemainingCapacity(s, (4ULL * 4ull) + 16ULL + ticket->ServiceTicketLength +
 	                                           ticket->TicketGrantingTicketLength))
 		return FALSE;
 
@@ -2172,11 +2206,13 @@ static int nla_decode_ts_request(rdpNla* nla, wStream* s)
 		return -1;
 	}
 
+	size_t tagcount = 0;
 	while (WinPrAsn1DecReadContextualTag(&dec, &tag, &dec2) != 0)
 	{
 		WinPrAsn1Decoder dec3 = WinPrAsn1Decoder_init();
 		WinPrAsn1_OctetString octet_string = WINPR_C_ARRAY_INIT;
 
+		tagcount++;
 		switch (tag)
 		{
 			case 1:
@@ -2234,7 +2270,7 @@ static int nla_decode_ts_request(rdpNla* nla, wStream* s)
 		}
 	}
 
-	return 1;
+	return tagcount > 0 ? 1 : -1;
 }
 
 int nla_recv_pdu(rdpNla* nla, wStream* s)
@@ -2321,6 +2357,13 @@ int nla_recv_pdu(rdpNla* nla, wStream* s)
 
 				case STATUS_LOGON_TYPE_NOT_GRANTED:
 					code = FREERDP_ERROR_CONNECT_LOGON_TYPE_NOT_GRANTED;
+					break;
+
+				case STATUS_NTLM_BLOCKED:
+				/* mstsc shows the same ambiguity for this code: NTLM policy block, or a
+				 * CredSSP encryption oracle remediation mismatch. */
+				case SEC_E_UNSUPPORTED_FUNCTION:
+					code = FREERDP_ERROR_CONNECT_NTLM_BLOCKED;
 					break;
 
 				default:

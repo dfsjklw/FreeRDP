@@ -115,6 +115,9 @@ struct rdpsnd_plugin
 	size_t references;
 	BOOL OnOpenCalled;
 	BOOL async;
+	BOOL firstFlagReceived;
+	UINT32 totalLength;
+	BOOL connected;
 };
 
 WINPR_ATTR_NODISCARD
@@ -529,6 +532,11 @@ static UINT rdpsnd_send_wave_confirm_pdu(rdpsndPlugin* rdpsnd, UINT16 wTimeStamp
 	return rdpsnd_virtual_channel_write(rdpsnd, pdu);
 }
 
+/* Audio the client may queue beyond the current sample before it drops
+ * samples as an overrun. The check is meant to stop old servers from
+ * queueing seconds of audio; jitter and bursts are tens of milliseconds. */
+#define RDPSND_OVERRUN_SLACK_MS 200
+
 WINPR_ATTR_NODISCARD
 static BOOL rdpsnd_detect_overrun(rdpsndPlugin* rdpsnd, const AUDIO_FORMAT* format, size_t size)
 {
@@ -603,8 +611,10 @@ static BOOL rdpsnd_detect_overrun(rdpsndPlugin* rdpsnd, const AUDIO_FORMAT* form
 		/* Calculate remaining duration to be played */
 		remainingDuration = totalDuration - (now - rdpsnd->startPlayTime);
 
-		/* Maximum allow duration calculation */
-		maxDuration = duration * 2 + rdpsnd->latency;
+		/* Maximum allow duration calculation: at least RDPSND_OVERRUN_SLACK_MS
+		 * on top, so samples that arrive in a burst (a late one followed by
+		 * an on-time one, or a server sending several at once) are kept */
+		maxDuration = duration * 2 + MAX(rdpsnd->latency, RDPSND_OVERRUN_SLACK_MS);
 
 		if (remainingDuration + duration > maxDuration)
 		{
@@ -920,6 +930,50 @@ static BOOL rdpsnd_set_device_name(rdpsndPlugin* rdpsnd, const char* device_name
 	return (rdpsnd->device_name != nullptr);
 }
 
+/* format:<format> accepts a numeric wFormatTag (e.g. 0x704F) or the name
+ * audio_format_get_tag_string() returns for it, with or without the
+ * WAVE_FORMAT_ prefix (e.g. opus, alaw, aac_ms).
+ * Anything else is rejected instead of silently becoming WAVE_FORMAT_UNKNOWN,
+ * which would allow any format. */
+WINPR_ATTR_NODISCARD
+static BOOL rdpsnd_parse_format_tag(const char* value, UINT16* tag)
+{
+	static const char prefix[] = "WAVE_FORMAT_";
+	const size_t prefixlen = strnlen(prefix, sizeof(prefix));
+
+	WINPR_ASSERT(value);
+	WINPR_ASSERT(tag);
+
+	char* end = nullptr;
+	errno = 0;
+	const unsigned long val = strtoul(value, &end, 0);
+	if ((errno == 0) && (end != value) && (*end == '\0'))
+	{
+		if (val > UINT16_MAX)
+			return FALSE;
+		*tag = (UINT16)val;
+		return TRUE;
+	}
+
+	const char* name = value;
+	if (_strnicmp(name, prefix, prefixlen) == 0)
+		name += prefixlen;
+
+	for (UINT32 x = 0; x <= UINT16_MAX; x++)
+	{
+		const char* str = audio_format_get_tag_string((UINT16)x);
+		if (strncmp(str, prefix, prefixlen) == 0)
+			str += prefixlen;
+		if (_stricmp(name, str) == 0)
+		{
+			*tag = (UINT16)x;
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
 /**
  * Function description
  *
@@ -977,12 +1031,18 @@ static UINT rdpsnd_process_addin_args(rdpsndPlugin* rdpsnd, const ADDIN_ARGV* ar
 			}
 			CommandLineSwitchCase(arg, "format")
 			{
-				unsigned long val = strtoul(arg->Value, nullptr, 0);
+				UINT16 tag = WAVE_FORMAT_UNKNOWN;
 
-				if ((errno != 0) || (val > UINT16_MAX))
+				if (!rdpsnd_parse_format_tag(arg->Value, &tag))
+				{
+					WLog_Print(rdpsnd->log, WLOG_ERROR,
+					           "invalid format '%s', expected a format tag (e.g. 0x704F) or "
+					           "a WAVE_FORMAT_ name (e.g. opus, pcm, alaw, aac_ms)",
+					           arg->Value);
 					return CHANNEL_RC_INITIALIZATION_ERROR;
+				}
 
-				rdpsnd->fixed_format->wFormatTag = (UINT16)val;
+				rdpsnd->fixed_format->wFormatTag = tag;
 			}
 			CommandLineSwitchCase(arg, "rate")
 			{
@@ -1059,6 +1119,9 @@ static UINT rdpsnd_process_connect(rdpsndPlugin* rdpsnd)
 	} backends[] = {
 #if defined(WITH_IOSAUDIO)
 		{ "ios", "" },
+#endif
+#if defined(WITH_AAUDIO)
+		{ "aaudio", "" },
 #endif
 #if defined(WITH_OPENSLES)
 		{ "opensles", "" },
@@ -1150,10 +1213,9 @@ UINT rdpsnd_virtual_channel_write(rdpsndPlugin* rdpsnd, wStream* s)
 	{
 		if (rdpsnd->dynamic)
 		{
-			IWTSVirtualChannel* channel = nullptr;
-			if (rdpsnd->listener_callback)
+			if (rdpsnd->listener_callback && rdpsnd->connected)
 			{
-				channel = rdpsnd->listener_callback->channel_callback->channel;
+				IWTSVirtualChannel* channel = rdpsnd->listener_callback->channel_callback->channel;
 				status =
 				    channel->Write(channel, (UINT32)Stream_Length(s), Stream_Buffer(s), nullptr);
 			}
@@ -1192,21 +1254,39 @@ static UINT rdpsnd_virtual_channel_event_data_received(rdpsndPlugin* plugin, voi
 
 	if (dataFlags & CHANNEL_FLAG_FIRST)
 	{
+		if (plugin->firstFlagReceived)
+			return ERROR_INVALID_DATA;
+		plugin->firstFlagReceived = TRUE;
+
 		if (!plugin->data_in)
-			plugin->data_in = StreamPool_Take(plugin->pool, totalLength);
+			plugin->data_in = StreamPool_Take(plugin->pool, dataLength);
 
 		Stream_ResetPosition(plugin->data_in);
+		plugin->totalLength = totalLength;
 	}
+
+	if (!plugin->data_in)
+		return ERROR_INVALID_DATA;
 
 	if (!Stream_EnsureRemainingCapacity(plugin->data_in, dataLength))
 		return CHANNEL_RC_NO_MEMORY;
 
 	Stream_Write(plugin->data_in, pData, dataLength);
 
+	if ((Stream_GetPosition(plugin->data_in) > totalLength) || (totalLength != plugin->totalLength))
+		return ERROR_INVALID_DATA;
+
 	if (dataFlags & CHANNEL_FLAG_LAST)
 	{
+		if (!plugin->firstFlagReceived)
+			return ERROR_INVALID_DATA;
+		if (Stream_GetPosition(plugin->data_in) != totalLength)
+			return ERROR_INVALID_DATA;
+		plugin->firstFlagReceived = FALSE;
+
 		Stream_SealLength(plugin->data_in);
 		Stream_ResetPosition(plugin->data_in);
+		plugin->totalLength = 0;
 
 		if (plugin->async)
 		{
@@ -1756,11 +1836,10 @@ WINPR_ATTR_NODISCARD
 static UINT rdpsnd_on_close(IWTSVirtualChannelCallback* pChannelCallback)
 {
 	GENERIC_CHANNEL_CALLBACK* callback = (GENERIC_CHANNEL_CALLBACK*)pChannelCallback;
-	rdpsndPlugin* rdpsnd = nullptr;
 
 	WINPR_ASSERT(callback);
 
-	rdpsnd = (rdpsndPlugin*)callback->plugin;
+	rdpsndPlugin* rdpsnd = (rdpsndPlugin*)callback->plugin;
 	WINPR_ASSERT(rdpsnd);
 
 	rdpsnd->OnOpenCalled = FALSE;
@@ -1777,6 +1856,7 @@ static UINT rdpsnd_on_close(IWTSVirtualChannelCallback* pChannelCallback)
 	}
 
 	free(pChannelCallback);
+	rdpsnd->connected = FALSE;
 	return CHANNEL_RC_OK;
 }
 
@@ -1788,12 +1868,22 @@ static UINT rdpsnd_on_new_channel_connection(IWTSListenerCallback* pListenerCall
                                              IWTSVirtualChannelCallback** ppCallback)
 // NOLINTEND(readability-non-const-parameter)
 {
-	GENERIC_CHANNEL_CALLBACK* callback = nullptr;
 	GENERIC_LISTENER_CALLBACK* listener_callback = (GENERIC_LISTENER_CALLBACK*)pListenerCallback;
 	WINPR_ASSERT(listener_callback);
 	WINPR_ASSERT(pChannel);
 	WINPR_ASSERT(ppCallback);
-	callback = (GENERIC_CHANNEL_CALLBACK*)calloc(1, sizeof(GENERIC_CHANNEL_CALLBACK));
+
+	rdpsndPlugin* rdpsnd = (rdpsndPlugin*)listener_callback->plugin;
+	WINPR_ASSERT(rdpsnd);
+
+	if (rdpsnd->connected)
+	{
+		WLog_Print(rdpsnd->log, WLOG_ERROR, "Channel already connected, terminating.");
+		return ERROR_DEVICE_ALREADY_ATTACHED;
+	}
+
+	GENERIC_CHANNEL_CALLBACK* callback =
+	    (GENERIC_CHANNEL_CALLBACK*)calloc(1, sizeof(GENERIC_CHANNEL_CALLBACK));
 
 	WINPR_UNUSED(Data);
 	WINPR_UNUSED(pbAccept);
@@ -1812,6 +1902,7 @@ static UINT rdpsnd_on_new_channel_connection(IWTSListenerCallback* pListenerCall
 	callback->channel = pChannel;
 	listener_callback->channel_callback = callback;
 	*ppCallback = &callback->iface;
+	rdpsnd->connected = TRUE;
 	return CHANNEL_RC_OK;
 }
 

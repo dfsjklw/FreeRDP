@@ -11,9 +11,7 @@
 	<key>CFBundleIconFiles</key>
 	<array>
 		<string>@MACOSX_BUNDLE_ICON_FILE@</string>
-		<string>Icon-72.png</string>
-		<string>Icon@2x.png</string>
-		<string>Icon-72@2x.png</string>
+		@IOS_CLIENT_ICON_FILES@
 	</array>
 	<key>CFBundleGetInfoString</key>
 	<string>@MACOSX_BUNDLE_INFO_STRING@</string>
@@ -56,8 +54,6 @@
 	<dict/>
 	<key>UIPrerenderedIcon</key>
 	<true/>
-	<key>UIUserInterfaceStyle</key>
-	<string>Light</string>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
@@ -72,5 +68,11 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>FreeRDP uses your camera when you enable camera redirection to a remote desktop.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>FreeRDP uses your microphone when you enable microphone redirection to a remote desktop.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>FreeRDP connects to remote desktops and gateways on your local network.</string>
 </dict>
 </plist>

@@ -712,7 +712,7 @@ static BOOL transport_default_accept_tls(rdpTransport* transport)
 	return TRUE;
 }
 
-BOOL transport_accept_nla(rdpTransport* transport)
+BOOL transport_accept_nla(rdpTransport* transport, BOOL ext)
 {
 	rdpContext* context = transport_get_context(transport);
 	rdpSettings* settings = nullptr;
@@ -736,6 +736,7 @@ BOOL transport_accept_nla(rdpTransport* transport)
 		transport_set_nla_mode(transport, TRUE);
 	}
 
+	nla_set_early_user_auth(transport->nla, ext);
 	if (nla_authenticate(transport->nla) < 0)
 	{
 		WLog_Print(transport->log, WLOG_ERROR, "client authentication failure");
@@ -956,6 +957,7 @@ int transport_read_pdu(rdpTransport* transport, wStream* s)
 	return IFCALLRESULT(-1, transport->io.ReadPdu, transport, s);
 }
 
+WINPR_ATTR_NODISCARD
 static SSIZE_T parse_nla_mode_pdu(rdpTransport* transport, wStream* stream)
 {
 	SSIZE_T pduLength = 0;
@@ -971,45 +973,45 @@ static SSIZE_T parse_nla_mode_pdu(rdpTransport* transport, wStream* stream)
 	if (Stream_GetRemainingLength(s) < 1)
 		return 0;
 	Stream_Read_UINT8(s, typeEncoding);
-	if (typeEncoding == 0x30)
+	if (typeEncoding != 0x30)
+		return -1;
+
+	/* TSRequest (NLA) */
+	UINT8 lengthEncoding = 0;
+	if (Stream_GetRemainingLength(s) < 1)
+		return 0;
+	Stream_Read_UINT8(s, lengthEncoding);
+	if (lengthEncoding & 0x80)
 	{
-		/* TSRequest (NLA) */
-		UINT8 lengthEncoding = 0;
-		if (Stream_GetRemainingLength(s) < 1)
-			return 0;
-		Stream_Read_UINT8(s, lengthEncoding);
-		if (lengthEncoding & 0x80)
+		if ((lengthEncoding & ~(0x80)) == 1)
 		{
-			if ((lengthEncoding & ~(0x80)) == 1)
-			{
-				UINT8 length = 0;
-				if (Stream_GetRemainingLength(s) < 1)
-					return 0;
-				Stream_Read_UINT8(s, length);
-				pduLength = length;
-				pduLength += 3;
-			}
-			else if ((lengthEncoding & ~(0x80)) == 2)
-			{
-				/* check for header bytes already read in previous calls */
-				UINT16 length = 0;
-				if (Stream_GetRemainingLength(s) < 2)
-					return 0;
-				Stream_Read_UINT16_BE(s, length);
-				pduLength = length;
-				pduLength += 4;
-			}
-			else
-			{
-				WLog_Print(transport->log, WLOG_ERROR, "Error reading TSRequest!");
-				return -1;
-			}
+			UINT8 length = 0;
+			if (Stream_GetRemainingLength(s) < 1)
+				return 0;
+			Stream_Read_UINT8(s, length);
+			pduLength = length;
+			pduLength += 3;
+		}
+		else if ((lengthEncoding & ~(0x80)) == 2)
+		{
+			/* check for header bytes already read in previous calls */
+			UINT16 length = 0;
+			if (Stream_GetRemainingLength(s) < 2)
+				return 0;
+			Stream_Read_UINT16_BE(s, length);
+			pduLength = length;
+			pduLength += 4;
 		}
 		else
 		{
-			pduLength = lengthEncoding;
-			pduLength += 2;
+			WLog_Print(transport->log, WLOG_ERROR, "Error reading TSRequest!");
+			return -1;
 		}
+	}
+	else
+	{
+		pduLength = lengthEncoding;
+		pduLength += 2;
 	}
 
 	return pduLength;
@@ -1137,7 +1139,7 @@ static int transport_default_read_pdu(rdpTransport* transport, wStream* s)
 	}
 	else if (transport->earlyUserAuth)
 	{
-		if (!Stream_EnsureCapacity(s, 4))
+		if (!Stream_EnsureRemainingCapacity(s, 4))
 			return -1;
 		const SSIZE_T rc = transport_read_layer_bytes(transport, s, 4);
 		if (rc != 1)
@@ -1335,6 +1337,34 @@ static BOOL transport_default_get_public_key(rdpTransport* transport, const BYTE
 	*data = tls->PublicKey;
 	*length = tls->PublicKeyLength;
 
+	return TRUE;
+}
+
+BOOL transport_get_peer_address(rdpTransport* transport, struct sockaddr_storage* address,
+                                size_t* length)
+{
+	WINPR_ASSERT(transport);
+	WINPR_ASSERT(address);
+	WINPR_ASSERT(length);
+
+	if (transport->GatewayEnabled)
+		return FALSE;
+
+	int sockfd = -1;
+	if (transport->frontBio)
+		(void)BIO_get_fd(transport->frontBio, &sockfd);
+	if ((sockfd < 0) && transport->tls && transport->tls->underlying)
+		(void)BIO_get_fd(transport->tls->underlying, &sockfd);
+	if (sockfd < 0)
+	{
+		WLog_Print(transport->log, WLOG_DEBUG, "no socket found for the peer address");
+		return FALSE;
+	}
+
+	socklen_t len = sizeof(*address);
+	if (getpeername(sockfd, (struct sockaddr*)address, &len) != 0)
+		return FALSE;
+	*length = len;
 	return TRUE;
 }
 

@@ -42,6 +42,8 @@
 
 #define TAG FREERDP_TAG("common")
 
+static const char magic[] = "RDPDR_DEVICE_EX";
+
 struct RDPDR_DEVICE_EX
 {
 	union
@@ -53,6 +55,7 @@ struct RDPDR_DEVICE_EX
 		ALIGN64 RDPDR_PARALLEL parallel;
 		ALIGN64 RDPDR_SMARTCARD smartcard;
 	} u;
+	char magic[16];
 	ALIGN64 ADDIN_ARGV* args;
 };
 
@@ -339,6 +342,9 @@ RDPDR_DEVICE* freerdp_device_new(UINT32 Type, size_t count, const char* const ar
 	device->u.base.Id = 0;
 	device->u.base.Type = Type;
 
+	WINPR_STATIC_ASSERT(sizeof(magic) == sizeof(device->magic));
+	memcpy(device->magic, magic, sizeof(device->magic));
+
 	if (count > 0)
 	{
 		device->u.base.Name = _strdup(args[0]);
@@ -452,7 +458,15 @@ void freerdp_device_free(RDPDR_DEVICE* device)
 		default:
 			break;
 	}
-	freerdp_addin_argv_free(cnv.ex->args);
+
+	WINPR_STATIC_ASSERT(sizeof(magic) == sizeof(cnv.ex->magic));
+	if (memcmp(magic, cnv.ex->magic, sizeof(magic)) == 0)
+		freerdp_addin_argv_free(cnv.ex->args);
+	else
+		WLog_WARN(TAG,
+		          "freerdp_device_free called with argument not allocated by freerdp_device_new! "
+		          "This is not supported with FreeRDP 3.x and might crash your application");
+
 	free(cnv.dev->Name);
 	free(cnv.dev);
 }
@@ -1571,6 +1585,11 @@ BOOL freerdp_settings_set_pointer_len(rdpSettings* settings, FreeRDP_Settings_Ke
 			return freerdp_settings_set_pointer_len_(settings, id, FreeRDP_UINT32_UNUSED, data, len,
 			                                         sizeof(TIME_ZONE_INFORMATION));
 		case FreeRDP_BitmapCacheV2CellInfo:
+			if (len > 5)
+			{
+				WLog_ERR(TAG, "FreeRDP_BitmapCacheV2CellInfo::len must be >= 0 and <= 5");
+				return FALSE;
+			}
 			return freerdp_settings_set_pointer_len_(settings, id, FreeRDP_BitmapCacheV2NumCells,
 			                                         data, len, sizeof(BITMAP_CACHE_V2_CELL_INFO));
 		case FreeRDP_GlyphCache:
@@ -4537,6 +4556,32 @@ rdpSettings* freerdp_settings_deserialize(const char* jstr, size_t length)
 		return nullptr;
 	}
 
+	rdpSettings* settings = freerdp_settings_new(0);
+	if (!settings)
+	{
+		WLog_Print(log, WLOG_ERROR, "freerdp_settings_new failed");
+		goto fail;
+	}
+
+	if (!freerdp_settings_apply_from_json(settings, json))
+		goto fail;
+
+	WINPR_JSON_Delete(json);
+	return settings;
+
+fail:
+	freerdp_settings_free(settings);
+	WINPR_JSON_Delete(json);
+	return nullptr;
+}
+
+BOOL freerdp_settings_apply_from_json(rdpSettings* settings, WINPR_JSON* json)
+{
+	wLog* log = WLog_Get(TAG);
+
+	WINPR_ASSERT(settings);
+	WINPR_ASSERT(json);
+
 	WINPR_JSON* jbool = WINPR_JSON_GetObjectItemCaseSensitive(
 	    json, freerdp_settings_get_type_name_for_type(RDP_SETTINGS_TYPE_BOOL));
 	WINPR_JSON* juint16 = WINPR_JSON_GetObjectItemCaseSensitive(
@@ -4556,12 +4601,6 @@ rdpSettings* freerdp_settings_deserialize(const char* jstr, size_t length)
 	WINPR_JSON* jpointer = WINPR_JSON_GetObjectItemCaseSensitive(
 	    json, freerdp_settings_get_type_name_for_type(RDP_SETTINGS_TYPE_POINTER));
 
-	rdpSettings* settings = freerdp_settings_new(0);
-	if (!settings)
-	{
-		WLog_Print(log, WLOG_ERROR, "freerdp_settings_new failed");
-		goto fail;
-	}
 	if (!jbool || !juint16 || !jint16 || !juint32 || !jint32 || !juint64 || !jint64 || !jstring ||
 	    !jpointer)
 		goto fail;
@@ -4656,13 +4695,10 @@ rdpSettings* freerdp_settings_deserialize(const char* jstr, size_t length)
 		}
 	}
 
-	WINPR_JSON_Delete(json);
-	return settings;
+	return TRUE;
 
 fail:
-	freerdp_settings_free(settings);
-	WINPR_JSON_Delete(json);
-	return nullptr;
+	return FALSE;
 }
 
 const ADDIN_ARGV* freerdp_device_get_args(const RDPDR_DEVICE* device)

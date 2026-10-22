@@ -13,6 +13,7 @@ set(TESTS
     TestFreeRDPCodecZGfx.c
     TestFreeRDPCodecPlanar.c
     TestFreeRDPCodecCopy.c
+    TestFreeRDPCodecYuv.c
     TestFreeRDPCodecCursor.c
     TestFreeRDPCodecClear.c
     TestFreeRDPCodecInterleaved.c
@@ -26,6 +27,10 @@ endif()
 
 if(WITH_GFX_AV1)
   list(APPEND TESTS TestFreeRDPCodecAV1.c)
+endif()
+
+if(WITH_OPUS AND NOT WITH_DSP_FFMPEG)
+  list(APPEND TESTS TestFreeRDPCodecDsp.c)
 endif()
 
 if(BUILD_TESTING_INTERNAL)
@@ -78,7 +83,7 @@ set_target_properties(${MODULE_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TEST
 
 foreach(test ${TESTS})
   get_filename_component(TestName ${test} NAME_WE)
-  add_test(${TestName} ${TESTING_OUTPUT_DIRECTORY}/${MODULE_NAME} ${TestName})
+  add_test(NAME ${TestName} COMMAND ${MODULE_NAME} ${TestName})
 endforeach()
 
 set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "FreeRDP/Test")

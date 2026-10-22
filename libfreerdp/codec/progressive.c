@@ -365,23 +365,23 @@ static inline RFX_PROGRESSIVE_TILE* progressive_tile_new(void)
 
 	{
 		const size_t dataLen = 1ull * tile->stride * tile->height;
-		tile->data = (BYTE*)winpr_aligned_malloc(dataLen, 16);
+		tile->data = (BYTE*)winpr_aligned_calloc(tile->stride, tile->height, 16);
 		if (!tile->data)
 			goto fail;
 		memset(tile->data, 0xFF, dataLen);
 	}
 
 	{
-		const size_t signLen = (8192ULL + 32ULL) * 3ULL;
-		tile->sign = (BYTE*)winpr_aligned_malloc(signLen, 16);
+		const size_t signLen = (8192ULL + 32ULL);
+		tile->sign = (BYTE*)winpr_aligned_calloc(3, signLen, 16);
 	}
 
 	if (!tile->sign)
 		goto fail;
 
 	{
-		const size_t currentLen = (8192ULL + 32ULL) * 3ULL;
-		tile->current = (BYTE*)winpr_aligned_malloc(currentLen, 16);
+		const size_t currentLen = (8192ULL + 32ULL);
+		tile->current = (BYTE*)winpr_aligned_calloc(3, currentLen, 16);
 	}
 	if (!tile->current)
 		goto fail;
@@ -401,18 +401,23 @@ progressive_allocate_tile_cache(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surf
 	WINPR_ASSERT(surface);
 	WINPR_ASSERT(surface->gridSize > 0);
 
+	UINT32 gridSize = surface->gridSize;
 	if (surface->tiles)
 	{
-		oldIndex = surface->gridSize;
-		while (surface->gridSize < min)
-			surface->gridSize += 1024;
+		oldIndex = gridSize;
+		while (gridSize < min)
+		{
+			if (gridSize > UINT32_MAX - 1024)
+				return FALSE;
+			gridSize += 1024;
+		}
 	}
 
-	void* tmp = winpr_aligned_recalloc((void*)surface->tiles, surface->gridSize,
-	                                   sizeof(RFX_PROGRESSIVE_TILE*), 32);
+	void* tmp =
+	    winpr_aligned_recalloc((void*)surface->tiles, gridSize, sizeof(RFX_PROGRESSIVE_TILE*), 32);
 	if (!tmp)
 		return FALSE;
-	surface->tilesSize = surface->gridSize;
+	surface->tilesSize = gridSize;
 	surface->tiles = (RFX_PROGRESSIVE_TILE**)tmp;
 
 	for (size_t x = oldIndex; x < surface->tilesSize; x++)
@@ -422,11 +427,11 @@ progressive_allocate_tile_cache(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surf
 			return FALSE;
 	}
 
-	tmp =
-	    winpr_aligned_recalloc(surface->updatedTileIndices, surface->gridSize, sizeof(UINT32), 32);
+	tmp = winpr_aligned_recalloc(surface->updatedTileIndices, gridSize, sizeof(UINT32), 32);
 	if (!tmp)
 		return FALSE;
 
+	surface->gridSize = gridSize;
 	surface->updatedTileIndices = tmp;
 
 	return TRUE;
@@ -876,7 +881,8 @@ progressive_rfx_decode_component(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive
 	CopyMemory(sign, buffer, 4096ULL * 2ULL);
 	if (!extrapolate)
 	{
-		rfx_differential_decode(buffer + 4032, 64);
+		if (!rfx_differential_decode(buffer + 4032, 64))
+			return -1;
 		if (!progressive_rfx_decode_block(prims, &buffer[0], 1024, shift->HL1)) /* HL1 */
 			return -1;
 		if (!progressive_rfx_decode_block(prims, &buffer[1024], 1024, shift->LH1)) /* LH1 */
@@ -918,7 +924,8 @@ progressive_rfx_decode_component(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive
 			return -1;
 		if (!progressive_rfx_decode_block(prims, &buffer[3951], 64, shift->HH3)) /* HH3 */
 			return -1;
-		rfx_differential_decode(&buffer[4015], 81);                           /* LL3 */
+		if (!rfx_differential_decode(&buffer[4015], 81)) /* LL3 */
+			return -1;
 		if (!progressive_rfx_decode_block(prims, &buffer[4015], 81, shift->LL3)) /* LL3 */
 			return -1;
 	}
@@ -2341,7 +2348,7 @@ static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
                                 PROGRESSIVE_BLOCK_REGION* WINPR_RESTRICT region,
                                 REGION16* WINPR_RESTRICT invalidRegion)
 {
-	BOOL rc = TRUE;
+	BOOL rc = FALSE;
 	REGION16 clippingRects = WINPR_C_ARRAY_INIT;
 	region16_init(&clippingRects);
 
@@ -2393,24 +2400,23 @@ static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
 
 		for (UINT32 j = 0; j < nbUpdateRects; j++)
 		{
-			rc = FALSE;
 			const RECTANGLE_16* rect = &updateRects[j];
 			if (rect->left < updateRect.left)
-				break;
+				goto fail;
 			const UINT32 nXSrc = rect->left - updateRect.left;
 			const UINT32 nYSrc = rect->top - updateRect.top;
 			const UINT32 width = rect->right - rect->left;
 			const UINT32 height = rect->bottom - rect->top;
 
 			if (rect->left + width > surface->width)
-				break;
+				goto fail;
 			if (rect->top + height > surface->height)
-				break;
-			rc = freerdp_image_copy_no_overlap(
+				goto fail;
+			const BOOL res = freerdp_image_copy_no_overlap(
 			    pDstData, DstFormat, nDstStep, rect->left, rect->top, width, height, tile->data,
 			    progressive->format, tile->stride, nXSrc, nYSrc, nullptr, FREERDP_KEEP_DST_ALPHA);
-			if (!rc)
-				break;
+			if (!res)
+				goto fail;
 
 			if (invalidRegion)
 			{
@@ -2423,10 +2429,10 @@ static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
 		}
 
 		region16_uninit(&updateRegion);
-		if (!rc)
-			goto fail;
 		tile->dirty = FALSE;
 	}
+
+	rc = TRUE;
 
 fail:
 	region16_uninit(&clippingRects);
@@ -2439,7 +2445,7 @@ INT32 progressive_decompress(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
                              UINT32 nXDst, UINT32 nYDst, REGION16* WINPR_RESTRICT invalidRegion,
                              UINT16 surfaceId, UINT32 frameId)
 {
-	INT32 rc = 1;
+	INT32 rc = -1;
 
 	WINPR_ASSERT(progressive);
 	PROGRESSIVE_SURFACE_CONTEXT* surface = progressive_get_surface_data(progressive, surfaceId);
@@ -2500,6 +2506,8 @@ INT32 progressive_decompress(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
 	if (!update_tiles(progressive, surface, pDstData, DstFormat, nDstStep, nXDst, nYDst, region,
 	                  invalidRegion))
 		return -2002;
+
+	rc = 1;
 fail:
 	return rc;
 }

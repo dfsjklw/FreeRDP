@@ -822,6 +822,7 @@ static state_run_t peer_recv_callback_internal(WINPR_ATTR_UNUSED rdpTransport* t
 
 				settings->RdstlsSecurity = (SelectedProtocol & PROTOCOL_RDSTLS) != 0;
 				settings->NlaSecurity = (SelectedProtocol & PROTOCOL_HYBRID) != 0;
+				settings->ExtSecurity = (SelectedProtocol & PROTOCOL_HYBRID_EX) != 0;
 				settings->TlsSecurity = (SelectedProtocol & PROTOCOL_SSL) != 0;
 				settings->RdpSecurity = (SelectedProtocol == PROTOCOL_RDP) != 0;
 
@@ -1222,6 +1223,17 @@ static BOOL freerdp_peer_close(freerdp_peer* client)
 	SelectedProtocol = nego_get_selected_protocol(context->rdp->nego);
 
 	if (SelectedProtocol & PROTOCOL_FAILED_NEGO)
+		return TRUE;
+
+	/** The disconnection sequence below (Deactivate All + MCS Disconnect
+	 *  Provider Ultimatum) only applies to sessions where MCS has been
+	 *  established. If the connection never got past negotiation or NLA
+	 *  authentication (e.g. a malformed X.224 request, or wrong
+	 *  credentials), sending these PDUs emits an out-of-order X.224 DATA
+	 *  TPDU that strict clients (e.g. Windows App on macOS) cannot handle,
+	 *  leaving them hanging at "securing the connection" instead of
+	 *  failing fast. Just drop the TCP connection in that case. */
+	if (rdp_get_state(context->rdp) < CONNECTION_STATE_MCS_ATTACH_USER_CONFIRM)
 		return TRUE;
 
 	/**

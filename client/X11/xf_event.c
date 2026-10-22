@@ -19,6 +19,7 @@
  */
 
 #include <freerdp/config.h>
+#include "xf_reconnect.h"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -505,7 +506,11 @@ BOOL xf_generic_ButtonEvent_(xfContext* xfc, int x, int y, int button, Window wi
 		if (flags & (PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL))
 		{
 			if (down)
+			{
+				if (!xf_keyboard_flush_deferred_alt(xfc))
+					return FALSE;
 				freerdp_client_send_wheel_event(&xfc->common, flags);
+			}
 		}
 		else
 		{
@@ -539,6 +544,8 @@ BOOL xf_generic_ButtonEvent_(xfContext* xfc, int x, int y, int button, Window wi
 
 			xf_event_adjust_coordinates(xfc, &x, &y);
 
+			if (!xf_keyboard_flush_deferred_alt(xfc))
+				return FALSE;
 			if (extended)
 				freerdp_client_send_extended_button_event(&xfc->common, FALSE, flags, x, y);
 			else
@@ -679,8 +686,15 @@ static BOOL xf_event_FocusIn(xfContext* xfc, const XFocusInEvent* event, BOOL ap
 		xf_keyboard_release_all_keypress(xfc);
 	else
 	{
-		if (!xf_rail_send_activate(xfc, event->window, TRUE))
-			return FALSE;
+		/* Do not send TS_RAIL_ORDER_ACTIVATE to the server.
+		 *
+		 * In a RemoteApp session the server treats "this window became active"
+		 * as "the previously active window became inactive". A drop-down menu
+		 * is a separate top level window, so opening it deactivates the owner
+		 * window and Windows closes the menu again: the menu only flashes.
+		 * Skipping the notification keeps drop-down/context menus usable.
+		 *
+		 * See issues #4660, #1528 and #7460. */
 	}
 
 	xf_pointer_update_scale(xfc);
@@ -710,13 +724,16 @@ static BOOL xf_event_FocusOut(xfContext* xfc, const XFocusOutEvent* event, BOOL 
 	if (event->mode == NotifyWhileGrabbed)
 		XUngrabKeyboard(xfc->display, CurrentTime);
 
+	/* NotifyGrab matters even when the WM consumes Tab without changing focus. */
 	xf_keyboard_release_all_keypress(xfc);
 	if (app)
 	{
 		/* A pointer grab belongs to the previously focused RemoteApp window.
 		 * Keeping it would route clicks on local foreground windows back to it. */
 		xf_ungrab(xfc);
-		return xf_rail_send_activate(xfc, event->window, FALSE);
+		/* Same as in xf_event_FocusIn(): reporting the deactivation would close
+		 * a popup menu that has just been opened. */
+		return TRUE;
 	}
 
 	return TRUE;
@@ -944,6 +961,13 @@ static BOOL xf_event_MapNotify(xfContext* xfc, const XMapEvent* event, BOOL app)
 			 */
 			// xf_rail_send_client_system_command(xfc, appWindow->windowId, SC_RESTORE);
 			appWindow->is_mapped = TRUE;
+			if (appWindow->surfaceStale)
+			{
+				const UINT64 windowId = appWindow->windowId;
+				const UINT32 surfaceId = appWindow->surfaceId;
+				xf_rail_return_window(appWindow, FALSE);
+				return xf_AppWindowRepaintFromSurface(xfc, windowId, surfaceId);
+			}
 		}
 		xf_rail_return_window(appWindow, FALSE);
 	}
@@ -1258,6 +1282,8 @@ BOOL xf_event_process(freerdp* instance, const XEvent* event)
 
 	xfContext* xfc = (xfContext*)instance->context;
 	WINPR_ASSERT(xfc);
+	if (!xf_reconnect_event(xfc, event))
+		return FALSE;
 
 	rdpSettings* settings = xfc->common.context.settings;
 	WINPR_ASSERT(settings);
@@ -1446,7 +1472,11 @@ BOOL xf_generic_RawButtonEvent_(xfContext* xfc, int button, BOOL app, BOOL down,
 		if (flags & (PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL))
 		{
 			if (down)
+			{
+				if (!xf_keyboard_flush_deferred_alt(xfc))
+					return FALSE;
 				freerdp_client_send_wheel_event(&xfc->common, flags);
+			}
 		}
 		else
 		{
@@ -1465,6 +1495,8 @@ BOOL xf_generic_RawButtonEvent_(xfContext* xfc, int button, BOOL app, BOOL down,
 					flags |= PTR_FLAGS_DOWN;
 			}
 
+			if (!xf_keyboard_flush_deferred_alt(xfc))
+				return FALSE;
 			if (extended)
 				freerdp_client_send_extended_button_event(&xfc->common, TRUE, flags, 0, 0);
 			else

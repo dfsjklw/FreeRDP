@@ -627,7 +627,7 @@ static BOOL rdp_write_extended_info_packet(rdpRdp* rdp, wStream* s)
 
 	if (freerdp_settings_get_bool(settings, FreeRDP_SupportDynamicTimeZone))
 	{
-		if (!Stream_EnsureRemainingCapacity(s, 8 + 254 * sizeof(WCHAR)))
+		if (!Stream_EnsureRemainingCapacity(s, 8ull + 254ull * sizeof(WCHAR)))
 			goto fail;
 
 		Stream_Write_UINT16(s, 0); /* reserved1 (2 bytes) */
@@ -644,7 +644,7 @@ static BOOL rdp_write_extended_info_packet(rdpRdp* rdp, wStream* s)
 				goto fail;
 			rlen = WINPR_ASSERTING_INT_CAST(size_t, wlen);
 		}
-		Stream_Write_UINT16(s, (UINT16)rlen * sizeof(WCHAR));
+		Stream_Write_UINT16(s, WINPR_ASSERTING_INT_CAST(UINT16, rlen) * sizeof(WCHAR));
 		if (Stream_Write_UTF16_String_From_UTF8(s, rlen, tz, rstrlen, FALSE) < 0)
 			goto fail;
 		Stream_Write_UINT16(s, settings->DynamicDaylightTimeDisabled ? 0x01 : 0x00);
@@ -1062,7 +1062,8 @@ BOOL rdp_recv_client_info(rdpRdp* rdp, wStream* s)
 	UINT16 channelId = 0;
 	UINT16 securityFlags = 0;
 
-	WINPR_ASSERT(rdp_get_state(rdp) == CONNECTION_STATE_SECURE_SETTINGS_EXCHANGE);
+	if (!rdp_is_reached_state(rdp, CONNECTION_STATE_SECURE_SETTINGS_EXCHANGE))
+		return FALSE;
 
 	if (!rdp_read_header(rdp, s, &length, &channelId))
 		return FALSE;
@@ -1332,8 +1333,9 @@ static BOOL rdp_recv_logon_error_info(rdpRdp* rdp, wStream* s, logon_info_ex* in
 
 	Stream_Read_UINT32(s, errorNotificationType); /* errorNotificationType (4 bytes) */
 	Stream_Read_UINT32(s, errorNotificationData); /* errorNotificationData (4 bytes) */
-	WLog_DBG(TAG, "LogonErrorInfo: Data: 0x%08" PRIX32 " Type: 0x%08" PRIX32 "",
-	         errorNotificationData, errorNotificationType);
+	WLog_DBG(TAG, "LogonErrorInfo: Data: %s [0x%08" PRIX32 "] Type: %s [0x%08" PRIX32 "]",
+	         freerdp_get_logon_error_info_data(errorNotificationData), errorNotificationData,
+	         freerdp_get_logon_error_info_type(errorNotificationType), errorNotificationType);
 	if (instance->LogonErrorInfo)
 	{
 		const int rc =
@@ -1507,12 +1509,16 @@ static BOOL rdp_write_logon_info_v1(wStream* s, const logon_info* info)
 		if (len > charLen)
 			return FALSE;
 
-		const size_t wlen = len * sizeof(WCHAR);
+		const SSIZE_T wclen = ConvertUtf8NToWChar(info->domain, len, nullptr, 0);
+		if (wclen < 0)
+			return FALSE;
+		const size_t wzerolen = WINPR_ASSERTING_INT_CAST(size_t, wclen) + 1ull;
+		const size_t wlen = wzerolen * sizeof(WCHAR);
 		if (wlen > UINT32_MAX)
 			return FALSE;
 
 		Stream_Write_UINT32(s, (UINT32)wlen);
-		if (Stream_Write_UTF16_String_From_UTF8(s, charLen, info->domain, len, TRUE) < 0)
+		if (Stream_Write_UTF16_String_From_UTF8(s, wzerolen, info->domain, len, TRUE) < 0)
 			return FALSE;
 	}
 
@@ -1522,13 +1528,17 @@ static BOOL rdp_write_logon_info_v1(wStream* s, const logon_info* info)
 		if (len > userCharLen)
 			return FALSE;
 
-		const size_t wlen = len * sizeof(WCHAR);
+		const SSIZE_T wclen = ConvertUtf8NToWChar(info->username, len, nullptr, 0);
+		if (wclen < 0)
+			return FALSE;
+		const size_t wzerolen = WINPR_ASSERTING_INT_CAST(size_t, wclen) + 1ull;
+		const size_t wlen = wzerolen * sizeof(WCHAR);
 		if (wlen > UINT32_MAX)
 			return FALSE;
 
 		Stream_Write_UINT32(s, (UINT32)wlen);
 
-		if (Stream_Write_UTF16_String_From_UTF8(s, userCharLen, info->username, len, TRUE) < 0)
+		if (Stream_Write_UTF16_String_From_UTF8(s, wzerolen, info->username, len, TRUE) < 0)
 			return FALSE;
 	}
 
@@ -1562,7 +1572,7 @@ static BOOL rdp_write_logon_info_v2(wStream* s, const logon_info* info)
 			return FALSE;
 		domainLen = WINPR_ASSERTING_INT_CAST(size_t, wlen);
 	}
-	if (domainLen >= UINT32_MAX / sizeof(WCHAR))
+	if (domainLen >= (UINT32_MAX - 1) / sizeof(WCHAR))
 		return FALSE;
 	Stream_Write_UINT32(s, (UINT32)(domainLen + 1) * sizeof(WCHAR));
 
@@ -1574,7 +1584,7 @@ static BOOL rdp_write_logon_info_v2(wStream* s, const logon_info* info)
 			return FALSE;
 		usernameLen = WINPR_ASSERTING_INT_CAST(size_t, wlen);
 	}
-	if (usernameLen >= UINT32_MAX / sizeof(WCHAR))
+	if (usernameLen >= (UINT32_MAX - 1) / sizeof(WCHAR))
 		return FALSE;
 	Stream_Write_UINT32(s, (UINT32)(usernameLen + 1) * sizeof(WCHAR));
 	Stream_Seek(s, logonInfoV2ReservedSize);

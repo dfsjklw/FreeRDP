@@ -36,6 +36,10 @@
 #include "dsp_fdk_aac.h"
 #endif
 
+#if defined(WITH_MEDIACODEC)
+#include "dsp_mediacodec.h"
+#endif
+
 #if !defined(WITH_DSP_FFMPEG)
 #if defined(WITH_GSM)
 #include <gsm/gsm.h>
@@ -104,6 +108,8 @@ struct S_FREERDP_DSP_CONTEXT
 #if defined(WITH_OPUS)
 	OpusDecoder* opus_decoder;
 	OpusEncoder* opus_encoder;
+	wStream* opus_input;       /* samples not encoded yet */
+	size_t opus_packet_frames; /* the shortest packet to encode */
 #endif
 #if defined(WITH_FAAD2)
 	NeAACDecHandle faad;
@@ -276,7 +282,7 @@ static BOOL freerdp_dsp_resample(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 
 	size_t idone = 0;
 	size_t odone = 0;
-	sox_error_t error =
+	soxr_error_t error =
 	    soxr_process(context->sox, src, sframes, &idone, Stream_Buffer(context->common.resample),
 	                 Stream_Capacity(context->common.resample) / rbytes, &odone);
 	if (!Stream_SetLength(context->common.resample, odone * rbytes))
@@ -284,7 +290,7 @@ static BOOL freerdp_dsp_resample(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 
 	*data = Stream_Buffer(context->common.resample);
 	*length = Stream_Length(context->common.resample);
-	return (error == 0) != 0;
+	return (error == nullptr);
 #else
 	WLog_ERR(TAG, "Missing resample support, recompile -DWITH_SOXR=ON or -DWITH_DSP_FFMPEG=ON");
 	return FALSE;
@@ -493,6 +499,14 @@ static BOOL freerdp_dsp_decode_gsm610(FREERDP_DSP_CONTEXT* WINPR_RESTRICT contex
 
 	while (offset < size)
 	{
+		/* gsm_decode(GSM_OPT_WAV49) requires alternating fixed 33/32 bytes as input.
+		 * abort if the data supplied was inconsistent.
+		 */
+		const BOOL large = (offset % 65) == 0;
+		const size_t toadd = large ? 33 : 32;
+		if (size - offset < toadd)
+			return FALSE;
+
 		gsm_signal gsmBlockBuffer[160] = WINPR_C_ARRAY_INIT;
 		const int rc =
 		    gsm_decode(context->gsm,
@@ -502,10 +516,7 @@ static BOOL freerdp_dsp_decode_gsm610(FREERDP_DSP_CONTEXT* WINPR_RESTRICT contex
 		if (rc < 0)
 			return FALSE;
 
-		if ((offset % 65) == 0)
-			offset += 33;
-		else
-			offset += 32;
+		offset += toadd;
 
 		if (!Stream_EnsureRemainingCapacity(out, sizeof(gsmBlockBuffer)))
 			return FALSE;
@@ -569,13 +580,13 @@ static BOOL freerdp_dsp_decode_mp3(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	if (!valid_mp3_format(context))
 		return FALSE;
 	const size_t buffer_size =
-	    2 * context->common.format.nChannels * context->common.format.nSamplesPerSec;
+	    2ull * context->common.format.nChannels * context->common.format.nSamplesPerSec;
 
-	if (!Stream_EnsureCapacity(context->common.buffer, 2 * buffer_size))
+	if (!Stream_EnsureCapacity(context->common.buffer, 2ull * buffer_size))
 		return FALSE;
 
 	short* pcm_l = Stream_BufferAs(context->common.buffer, short);
-	short* pcm_r = Stream_BufferAs(context->common.buffer, short) + buffer_size;
+	short* pcm_r = Stream_BufferAs(context->common.buffer, short) + (buffer_size / sizeof(short));
 	const int rc = hip_decode(
 	    context->hip,
 	    WINPR_CAST_CONST_PTR_AWAY(/* API is not modifying content */ src, unsigned char*), size,
@@ -584,7 +595,7 @@ static BOOL freerdp_dsp_decode_mp3(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	if (rc <= 0)
 		return FALSE;
 
-	if (!Stream_EnsureRemainingCapacity(out, (size_t)rc * context->common.format.nChannels * 2))
+	if (!Stream_EnsureRemainingCapacity(out, (size_t)rc * context->common.format.nChannels * 2ull))
 		return FALSE;
 
 	for (int x = 0; x < rc; x++)
@@ -610,7 +621,7 @@ static BOOL freerdp_dsp_encode_mp3(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	    size / context->common.format.nChannels / context->common.format.wBitsPerSample / 8;
 
 	/* Ensure worst case buffer size for mp3 stream taken from LAME header */
-	if (!Stream_EnsureRemainingCapacity(out, 5 / 4 * samples_per_channel + 7200))
+	if (!Stream_EnsureRemainingCapacity(out, 5ull / 4ull * samples_per_channel + 7200ull))
 		return FALSE;
 
 	samples_per_channel = size / 2 /* size of a sample */ / context->common.format.nChannels;
@@ -680,7 +691,7 @@ static BOOL freerdp_dsp_decode_opus(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
                                     const BYTE* WINPR_RESTRICT src, size_t size,
                                     wStream* WINPR_RESTRICT out)
 {
-	if (!context || !src || !out)
+	if (!context || !context->opus_decoder || !src || !out)
 		return FALSE;
 
 	/* Max packet duration is 120ms (5760 at 48KHz) */
@@ -699,27 +710,68 @@ static BOOL freerdp_dsp_decode_opus(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	return TRUE;
 }
 
+/* Packet durations opus_encode() takes, in units of 2.5 ms, longest first. */
+static const UINT32 opus_packet_units[] = { 24, 16, 8, 4, 2, 1 };
+
+static BOOL opus_is_packet_frames(UINT32 rate, size_t frames)
+{
+	for (size_t x = 0; x < ARRAYSIZE(opus_packet_units); x++)
+	{
+		if (frames == 1ull * rate * opus_packet_units[x] / 400)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/*
+ * opus_encode() only takes 2.5, 5, 10, 20, 40 or 60 ms of audio, but callers hand over what their
+ * capture device delivered. Collect the samples and encode the longest valid packet, at least
+ * opus_packet_frames long; keep the rest for the next call. Nothing is written until enough
+ * samples arrived.
+ */
 static BOOL freerdp_dsp_encode_opus(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
                                     const BYTE* WINPR_RESTRICT src, size_t size,
                                     wStream* WINPR_RESTRICT out)
 {
-	if (!context || !src || !out)
+	if (!context || !context->opus_encoder || !context->opus_input || !src || !out)
 		return FALSE;
+
+	wStream* input = context->opus_input;
+	const UINT32 rate = context->common.format.nSamplesPerSec;
+	const size_t frame_bytes = sizeof(opus_int16) * context->common.format.nChannels;
+	if (!Stream_EnsureRemainingCapacity(input, size))
+		return FALSE;
+	Stream_Write(input, src, size);
+
+	const size_t available = Stream_GetPosition(input) / frame_bytes;
+	if (available < context->opus_packet_frames)
+		return TRUE;
+
+	size_t frames = 0;
+	for (size_t x = 0; x < ARRAYSIZE(opus_packet_units); x++)
+	{
+		frames = 1ull * rate * opus_packet_units[x] / 400;
+		if (frames <= available)
+			break;
+	}
 
 	/* Max packet duration is 120ms (5760 at 48KHz) */
 	const size_t max_size = OPUS_MAX_FRAMES * context->common.format.nChannels * sizeof(int16_t);
 	if (!Stream_EnsureRemainingCapacity(out, max_size))
 		return FALSE;
 
-	const size_t src_frames = size / sizeof(opus_int16) / context->common.format.nChannels;
-	const opus_int16* src_data = WINPR_PACKED_ALIGN_CAST(const opus_int16*, src);
-	const opus_int32 frames = opus_encode(
-	    context->opus_encoder, src_data, WINPR_ASSERTING_INT_CAST(opus_int32, src_frames),
-	    Stream_Pointer(out), WINPR_ASSERTING_INT_CAST(opus_int32, max_size));
-	if (frames < 0)
+	const opus_int16* src_data = WINPR_PACKED_ALIGN_CAST(const opus_int16*, Stream_Buffer(input));
+	const opus_int32 bytes =
+	    opus_encode(context->opus_encoder, src_data, WINPR_ASSERTING_INT_CAST(opus_int32, frames),
+	                Stream_Pointer(out), WINPR_ASSERTING_INT_CAST(opus_int32, max_size));
+	if (bytes < 0)
 		return FALSE;
-	return Stream_SafeSeek(out,
-	                       (size_t)frames * context->common.format.nChannels * sizeof(int16_t));
+	Stream_Seek(out, (size_t)bytes);
+
+	const size_t used = frames * frame_bytes;
+	const size_t left = Stream_GetPosition(input) - used;
+	memmove(Stream_Buffer(input), Stream_Buffer(input) + used, left);
+	return Stream_SetPosition(input, left);
 }
 #endif
 
@@ -886,7 +938,7 @@ static BOOL freerdp_dsp_encode_ima_adpcm(FREERDP_DSP_CONTEXT* WINPR_RESTRICT con
 		return FALSE;
 	if (!Stream_EnsureRemainingCapacity(out, size))
 		return FALSE;
-	if (!Stream_EnsureRemainingCapacity(context->common.buffer, size + 64))
+	if (!Stream_EnsureRemainingCapacity(context->common.buffer, size + 64ull))
 		return FALSE;
 
 	const size_t align = (context->common.format.nChannels > 1) ? 32 : 4;
@@ -1267,9 +1319,8 @@ FREERDP_DSP_CONTEXT* freerdp_dsp_context_new(BOOL encoder)
 		goto fail;
 
 	{
-		int rc;
 		int val = 1;
-		rc = gsm_option(context->gsm, GSM_OPT_WAV49, &val);
+		int rc = gsm_option(context->gsm, GSM_OPT_WAV49, &val);
 
 		if (rc < 0)
 			goto fail;
@@ -1322,6 +1373,10 @@ void freerdp_dsp_context_free(FREERDP_DSP_CONTEXT* context)
 	fdk_aac_dsp_uninit(ctx);
 #endif
 
+#if defined(WITH_MEDIACODEC)
+	mediacodec_aac_dsp_uninit((FREERDP_DSP_COMMON_CONTEXT*)context);
+#endif
+
 #if defined(WITH_DSP_FFMPEG)
 	freerdp_dsp_ffmpeg_context_free(context);
 #else
@@ -1345,6 +1400,7 @@ void freerdp_dsp_context_free(FREERDP_DSP_CONTEXT* context)
 			opus_decoder_destroy(context->opus_decoder);
 		if (context->opus_encoder)
 			opus_encoder_destroy(context->opus_encoder);
+	    Stream_Free(context->opus_input, TRUE);
 
 #endif
 #if defined(WITH_FAAD2)
@@ -1372,6 +1428,12 @@ BOOL freerdp_dsp_encode(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
                         const BYTE* WINPR_RESTRICT pdata, size_t length,
                         wStream* WINPR_RESTRICT out)
 {
+#if defined(WITH_MEDIACODEC)
+	FREERDP_DSP_COMMON_CONTEXT* mcctx = (FREERDP_DSP_COMMON_CONTEXT*)context;
+	if (mcctx && (mcctx->format.wFormatTag == WAVE_FORMAT_AAC_MS))
+		return mediacodec_aac_dsp_encode(mcctx, srcFormat, pdata, length, out);
+#endif
+
 #if defined(WITH_FDK_AAC)
 	FREERDP_DSP_COMMON_CONTEXT* ctx = (FREERDP_DSP_COMMON_CONTEXT*)context;
 	WINPR_ASSERT(ctx);
@@ -1449,6 +1511,12 @@ BOOL freerdp_dsp_decode(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
                         const AUDIO_FORMAT* WINPR_RESTRICT srcFormat,
                         const BYTE* WINPR_RESTRICT data, size_t length, wStream* WINPR_RESTRICT out)
 {
+#if defined(WITH_MEDIACODEC)
+	FREERDP_DSP_COMMON_CONTEXT* mcctx = (FREERDP_DSP_COMMON_CONTEXT*)context;
+	if (mcctx && (mcctx->format.wFormatTag == WAVE_FORMAT_AAC_MS))
+		return mediacodec_aac_dsp_decode(mcctx, srcFormat, data, length, out);
+#endif
+
 #if defined(WITH_FDK_AAC)
 	FREERDP_DSP_COMMON_CONTEXT* ctx = (FREERDP_DSP_COMMON_CONTEXT*)context;
 	WINPR_ASSERT(ctx);
@@ -1512,6 +1580,11 @@ BOOL freerdp_dsp_decode(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 
 BOOL freerdp_dsp_supports_format(const AUDIO_FORMAT* WINPR_RESTRICT format, BOOL encode)
 {
+#if defined(WITH_MEDIACODEC)
+	if (format && (format->wFormatTag == WAVE_FORMAT_AAC_MS))
+		return mediacodec_aac_dsp_supports_format(format, encode);
+#endif
+
 #if defined(WITH_FDK_AAC)
 	switch (format->wFormatTag)
 	{
@@ -1592,8 +1665,21 @@ BOOL freerdp_dsp_supports_format(const AUDIO_FORMAT* WINPR_RESTRICT format, BOOL
 
 BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
                                const AUDIO_FORMAT* WINPR_RESTRICT targetFormat,
-                               WINPR_ATTR_UNUSED UINT32 FramesPerPacket)
+                               UINT32 FramesPerPacket)
 {
+#if defined(WITH_MEDIACODEC)
+	if (!context || !targetFormat)
+		return FALSE;
+
+	if (targetFormat->wFormatTag == WAVE_FORMAT_AAC_MS)
+	{
+		FREERDP_DSP_COMMON_CONTEXT* ctx = (FREERDP_DSP_COMMON_CONTEXT*)context;
+		mediacodec_aac_dsp_uninit(ctx);
+		ctx->format = *targetFormat;
+		return mediacodec_aac_dsp_init(ctx, FramesPerPacket);
+	}
+#endif
+
 #if defined(WITH_FDK_AAC)
 	WINPR_ASSERT(targetFormat);
 	if (targetFormat->wFormatTag == WAVE_FORMAT_AAC_MS)
@@ -1656,8 +1742,18 @@ BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 
 #if defined(WITH_OPUS)
 
-	if (opus_is_valid_samplerate(&context->common.format))
+	if (context->opus_decoder)
+		opus_decoder_destroy(context->opus_decoder);
+	context->opus_decoder = nullptr;
+	if (context->opus_encoder)
+		opus_encoder_destroy(context->opus_encoder);
+	context->opus_encoder = nullptr;
+
+	if (context->common.format.wFormatTag == WAVE_FORMAT_OPUS)
 	{
+		if (!opus_is_valid_samplerate(&context->common.format))
+			return FALSE;
+
 		if (!context->common.encoder)
 		{
 			int opus_error = OPUS_OK;
@@ -1683,6 +1779,17 @@ BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 			                     OPUS_SET_BITRATE(context->common.format.nAvgBytesPerSec * 8));
 			if (opus_error != OPUS_OK)
 				return FALSE;
+
+			/* the packets the peer asked for if Opus allows them, else 20 ms */
+			const UINT32 rate = context->common.format.nSamplesPerSec;
+			context->opus_packet_frames =
+			    opus_is_packet_frames(rate, FramesPerPacket) ? FramesPerPacket : rate / 50;
+			if (!context->opus_input)
+				context->opus_input = Stream_New(nullptr, OPUS_MAX_FRAMES * sizeof(opus_int16) *
+				                                              context->common.format.nChannels);
+			if (!context->opus_input)
+				return FALSE;
+			Stream_ResetPosition(context->opus_input);
 		}
 	}
 

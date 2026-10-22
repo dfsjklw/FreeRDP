@@ -335,6 +335,41 @@ static void LIBUSB_CALL func_iso_callback(struct libusb_transfer* transfer)
 }
 
 WINPR_ATTR_NODISCARD
+static int func_get_interface_number(const LIBUSB_CONFIG_DESCRIPTOR* config, unsigned index)
+{
+	if (!config || !config->interface || (index >= config->bNumInterfaces))
+		return LIBUSB_ERROR_NOT_FOUND;
+
+	const LIBUSB_INTERFACE* interface = &config->interface[index];
+	if (!interface->altsetting || (interface->num_altsetting <= 0))
+		return LIBUSB_ERROR_NOT_FOUND;
+	return interface->altsetting[0].bInterfaceNumber;
+}
+
+WINPR_ATTR_NODISCARD
+static const LIBUSB_INTERFACE_DESCRIPTOR*
+func_get_interface_descriptor(const LIBUSB_CONFIG_DESCRIPTOR* config, BYTE number, BYTE alternate)
+{
+	if (!config || !config->interface)
+		return nullptr;
+
+	for (int index = 0; index < config->bNumInterfaces; index++)
+	{
+		const LIBUSB_INTERFACE* interface = &config->interface[index];
+		if (!interface->altsetting)
+			continue;
+		for (int alt = 0; alt < interface->num_altsetting; alt++)
+		{
+			const LIBUSB_INTERFACE_DESCRIPTOR* descriptor = &interface->altsetting[alt];
+			if ((descriptor->bInterfaceNumber == number) &&
+			    (descriptor->bAlternateSetting == alternate))
+				return descriptor;
+		}
+	}
+	return nullptr;
+}
+
+WINPR_ATTR_NODISCARD
 static const LIBUSB_ENDPOINT_DESCEIPTOR* func_get_ep_desc(LIBUSB_CONFIG_DESCRIPTOR* LibusbConfig,
                                                           MSUSB_CONFIG_DESCRIPTOR* MsConfig,
                                                           UINT32 EndpointAddress)
@@ -372,17 +407,15 @@ static const LIBUSB_ENDPOINT_DESCEIPTOR* func_get_ep_desc(LIBUSB_CONFIG_DESCRIPT
 
 static void LIBUSB_CALL func_bulk_transfer_cb(struct libusb_transfer* transfer)
 {
-	ASYNC_TRANSFER_USER_DATA* user_data = nullptr;
 	uint32_t streamID = 0;
-	wArrayList* list = nullptr;
 
-	user_data = (ASYNC_TRANSFER_USER_DATA*)transfer->user_data;
+	ASYNC_TRANSFER_USER_DATA* user_data = (ASYNC_TRANSFER_USER_DATA*)transfer->user_data;
 	if (!user_data)
 	{
 		WLog_ERR(TAG, "Invalid transfer->user_data!");
 		return;
 	}
-	list = user_data->queue;
+	wArrayList* list = user_data->queue;
 	ArrayList_Lock(list);
 	streamID = stream_id_from_buffer(transfer);
 
@@ -392,10 +425,47 @@ static void LIBUSB_CALL func_bulk_transfer_cb(struct libusb_transfer* transfer)
 		    ((STREAM_ID_PROXY << 30) | user_data->idev->get_ReqCompletion(user_data->idev));
 		const UINT32 RequestID = streamID & INTERFACE_ID_MASK;
 
+		UINT32 status = USBD_STATUS_SUCCESS;
+		switch (transfer->status)
+		{
+			case LIBUSB_TRANSFER_COMPLETED:
+				status = USBD_STATUS_SUCCESS;
+				break;
+
+			case LIBUSB_TRANSFER_ERROR:
+				status = USBD_STATUS_CANCELED;
+				break;
+
+			case LIBUSB_TRANSFER_TIMED_OUT:
+				status = USBD_STATUS_TIMEOUT;
+				break;
+
+				/* complete with a non error status */
+			case LIBUSB_TRANSFER_CANCELLED:
+				status = USBD_STATUS_SUCCESS;
+				break;
+
+			case LIBUSB_TRANSFER_STALL:
+				status = USBD_STATUS_STALL_PID;
+				break;
+
+			case LIBUSB_TRANSFER_NO_DEVICE:
+				status = USBD_STATUS_DEVICE_GONE;
+				break;
+
+			case LIBUSB_TRANSFER_OVERFLOW:
+				status = USBD_STATUS_BABBLE_DETECTED;
+				break;
+
+			default:
+				status = USBD_STATUS_CANCELED;
+				break;
+		}
+
 		user_data->cb(user_data->idev, user_data->callback, user_data->data, InterfaceId,
 		              user_data->noack, user_data->MessageId, RequestID,
-		              WINPR_ASSERTING_INT_CAST(uint32_t, transfer->num_iso_packets),
-		              transfer->status, user_data->StartFrame, user_data->ErrorCount,
+		              WINPR_ASSERTING_INT_CAST(uint32_t, transfer->num_iso_packets), status,
+		              user_data->StartFrame, user_data->ErrorCount,
 		              WINPR_ASSERTING_INT_CAST(uint32_t, transfer->actual_length),
 		              user_data->transferDir);
 		user_data->data = nullptr;
@@ -486,18 +556,25 @@ static BOOL func_set_usbd_status(URBDRC_PLUGIN* urbdrc, UDEVICE* pdev, UINT32* s
 
 static int func_config_release_all_interface(URBDRC_PLUGIN* urbdrc,
                                              LIBUSB_DEVICE_HANDLE* libusb_handle,
-                                             UINT32 NumInterfaces)
+                                             const LIBUSB_CONFIG_DESCRIPTOR* config)
 {
-	if (NumInterfaces > INT32_MAX)
-		return -1;
-	for (INT32 i = 0; i < (INT32)NumInterfaces; i++)
+	WINPR_ASSERT(urbdrc);
+	if (!config)
 	{
-		int ret = libusb_release_interface(libusb_handle, i);
-
+		(void)log_libusb_result(urbdrc->log, WLOG_ERROR,
+		                        "func_config_release_all_interface(config=nullptr)",
+		                        LIBUSB_ERROR_INVALID_PARAM);
+		return -1;
+	}
+	for (unsigned index = 0; index < config->bNumInterfaces; index++)
+	{
+		const int number = func_get_interface_number(config, index);
+		if (number < 0)
+			return -1;
+		const int ret = libusb_release_interface(libusb_handle, number);
 		if (log_libusb_result(urbdrc->log, WLOG_WARN, "libusb_release_interface", ret))
 			return -1;
 	}
-
 	return 0;
 }
 
@@ -511,23 +588,23 @@ static int func_claim_all_interface(URBDRC_PLUGIN* urbdrc, LIBUSB_DEVICE_HANDLE*
 		                        LIBUSB_ERROR_INVALID_PARAM);
 		return -1;
 	}
-	const unsigned NumInterfaces = config->bNumInterfaces;
-	WINPR_ASSERT(libusb_handle || (NumInterfaces == 0));
-
-	for (unsigned i = 0; i < NumInterfaces; i++)
+	for (unsigned index = 0; index < config->bNumInterfaces; index++)
 	{
-		WINPR_ASSERT(config->interface);
-		const struct libusb_interface* ifc = &config->interface[i];
-
-		WINPR_ASSERT(ifc->altsetting);
-
-		const int nr = ifc->altsetting[0].bInterfaceNumber;
-		const int ret = libusb_claim_interface(libusb_handle, nr);
-
-		if (log_libusb_result(urbdrc->log, WLOG_ERROR, "libusb_claim_interface", ret))
+		const int number = func_get_interface_number(config, index);
+		if (number < 0)
 			return -1;
+		int ret = libusb_claim_interface(libusb_handle, number);
+		if (log_libusb_result(urbdrc->log, WLOG_DEBUG, "libusb_claim_interface", ret))
+		{
+			/* With auto detach enabled the claim also fails when the kernel driver
+			 * cannot be detached, e.g. on FreeBSD where that requires root.
+			 * Retry without it, as claiming worked before auto detach was enabled. */
+			if (libusb_set_auto_detach_kernel_driver(libusb_handle, 0) == LIBUSB_SUCCESS)
+				ret = libusb_claim_interface(libusb_handle, number);
+			if (log_libusb_result(urbdrc->log, WLOG_ERROR, "libusb_claim_interface", ret))
+				return -1;
+		}
 	}
-
 	return 0;
 }
 
@@ -615,26 +692,19 @@ libusb_udev_complete_msconfig_setup(IUDEVICE* idev, MSUSB_CONFIG_DESCRIPTOR* MsC
 	/* replace MsPipes for libusb */
 	MSUSB_INTERFACE_DESCRIPTOR** MsInterfaces = MsConfig->MsInterfaces;
 
+	if (!MsInterfaces)
+		return nullptr;
 	for (UINT32 inum = 0; inum < MsConfig->NumInterfaces; inum++)
 	{
-		MSUSB_INTERFACE_DESCRIPTOR* MsInterface = MsInterfaces[inum];
-		if (MsInterface->InterfaceNumber >= MsConfig->NumInterfaces)
-		{
-			WLog_Print(urbdrc->log, WLOG_ERROR,
-			           "MSUSB_CONFIG_DESCRIPTOR::NumInterfaces (%" PRIu32
-			           " <= MSUSB_INTERFACE_DESCRIPTOR::InterfaceNumber( %" PRIu8 ")",
-			           MsConfig->NumInterfaces, MsInterface->InterfaceNumber);
+		const MSUSB_INTERFACE_DESCRIPTOR* MsInterface = MsInterfaces[inum];
+		if (!MsInterface)
 			return nullptr;
-		}
-
-		const LIBUSB_INTERFACE* LibusbInterface =
-		    &LibusbConfig->interface[MsInterface->InterfaceNumber];
-		if (MsInterface->AlternateSetting >= LibusbInterface->num_altsetting)
+		if (!func_get_interface_descriptor(LibusbConfig, MsInterface->InterfaceNumber,
+		                                   MsInterface->AlternateSetting))
 		{
 			WLog_Print(urbdrc->log, WLOG_ERROR,
-			           "LIBUSB_INTERFACE::num_altsetting (%" PRId32
-			           " <= MSUSB_INTERFACE_DESCRIPTOR::AlternateSetting( %" PRIu8 ")",
-			           LibusbInterface->num_altsetting, MsInterface->AlternateSetting);
+			           "USB interface %" PRIu8 " alternate setting %" PRIu8 " not found",
+			           MsInterface->InterfaceNumber, MsInterface->AlternateSetting);
 			return nullptr;
 		}
 	}
@@ -644,10 +714,9 @@ libusb_udev_complete_msconfig_setup(IUDEVICE* idev, MSUSB_CONFIG_DESCRIPTOR* MsC
 		MSUSB_INTERFACE_DESCRIPTOR* MsInterface = MsInterfaces[inum];
 
 		/* get libusb's number of endpoints */
-		const LIBUSB_INTERFACE* LibusbInterface =
-		    &LibusbConfig->interface[MsInterface->InterfaceNumber];
-		const LIBUSB_INTERFACE_DESCRIPTOR* LibusbAltsetting =
-		    &LibusbInterface->altsetting[MsInterface->AlternateSetting];
+		const LIBUSB_INTERFACE_DESCRIPTOR* LibusbAltsetting = func_get_interface_descriptor(
+		    LibusbConfig, MsInterface->InterfaceNumber, MsInterface->AlternateSetting);
+		WINPR_ASSERT(LibusbAltsetting);
 		const BYTE LibusbNumEndpoint = LibusbAltsetting->bNumEndpoints;
 		MSUSB_PIPE_DESCRIPTOR** t_MsPipes =
 		    (MSUSB_PIPE_DESCRIPTOR**)calloc(LibusbNumEndpoint, sizeof(MSUSB_PIPE_DESCRIPTOR*));
@@ -700,10 +769,9 @@ libusb_udev_complete_msconfig_setup(IUDEVICE* idev, MSUSB_CONFIG_DESCRIPTOR* MsC
 		MsOutSize += 16;
 		MSUSB_INTERFACE_DESCRIPTOR* MsInterface = MsInterfaces[inum];
 		/* get libusb's interface */
-		const LIBUSB_INTERFACE* LibusbInterface =
-		    &LibusbConfig->interface[MsInterface->InterfaceNumber];
-		const LIBUSB_INTERFACE_DESCRIPTOR* LibusbAltsetting =
-		    &LibusbInterface->altsetting[MsInterface->AlternateSetting];
+		const LIBUSB_INTERFACE_DESCRIPTOR* LibusbAltsetting = func_get_interface_descriptor(
+		    LibusbConfig, MsInterface->InterfaceNumber, MsInterface->AlternateSetting);
+		WINPR_ASSERT(LibusbAltsetting);
 		/* InterfaceHandle:  4 bytes
 		 * ---------------------------------------------------------------
 		 * ||<<< 1 byte >>>|<<< 1 byte >>>|<<< 1 byte >>>|<<< 1 byte >>>||
@@ -770,6 +838,9 @@ libusb_udev_complete_msconfig_setup(IUDEVICE* idev, MSUSB_CONFIG_DESCRIPTOR* MsC
 }
 
 WINPR_ATTR_NODISCARD
+static BOOL libusb_udev_detach_kernel_driver(IUDEVICE* idev);
+
+WINPR_ATTR_NODISCARD
 static int libusb_udev_select_configuration(IUDEVICE* idev, UINT32 bConfigurationValue)
 {
 	UDEVICE* pdev = (UDEVICE*)idev;
@@ -791,9 +862,16 @@ static int libusb_udev_select_configuration(IUDEVICE* idev, UINT32 bConfiguratio
 
 	if (MsConfig->InitCompleted)
 	{
-		func_config_release_all_interface(pdev->urbdrc, libusb_handle,
-		                                  (*LibusbConfig)->bNumInterfaces);
+		func_config_release_all_interface(pdev->urbdrc, libusb_handle, *LibusbConfig);
 	}
+
+	/* A kernel driver may have bound after the one-time detach done when the device was
+	 * announced: with hotplug the device is added on arrival, while usb-storage, uvcvideo or
+	 * snd-usb-audio probe a moment later. The kernel then rejects the configuration change
+	 * with EBUSY ("interface claimed by usb-storage while 'xfreerdp3' sets config") and the
+	 * device stays with the local driver. Detach again before changing the configuration. */
+	pdev->status &= (UINT16)~URBDRC_DEVICE_DETACH_KERNEL;
+	(void)libusb_udev_detach_kernel_driver(idev);
 
 	/* The configuration value -1 is mean to put the device in unconfigured state. */
 	if (bConfigurationValue == 0)
@@ -813,13 +891,12 @@ static int libusb_udev_select_configuration(IUDEVICE* idev, UINT32 bConfiguratio
 
 		if (log_libusb_result(urbdrc->log, WLOG_ERROR, "libusb_set_configuration", ret))
 		{
-			func_claim_all_interface(urbdrc, libusb_handle, (*LibusbConfig));
+			func_claim_all_interface(urbdrc, libusb_handle, *LibusbConfig);
 			return -1;
 		}
 	}
 
-	func_claim_all_interface(urbdrc, libusb_handle, (*LibusbConfig));
-	return 0;
+	return func_claim_all_interface(urbdrc, libusb_handle, *LibusbConfig);
 }
 
 WINPR_ATTR_NODISCARD
@@ -1143,14 +1220,17 @@ static BOOL libusb_udev_detach_kernel_driver(IUDEVICE* idev)
 
 	if ((pdev->status & URBDRC_DEVICE_DETACH_KERNEL) == 0)
 	{
-		for (int i = 0; i < pdev->LibusbConfig->bNumInterfaces; i++)
+		for (unsigned i = 0; i < pdev->LibusbConfig->bNumInterfaces; i++)
 		{
-			err = libusb_kernel_driver_active(pdev->libusb_handle, i);
+			const int number = func_get_interface_number(pdev->LibusbConfig, i);
+			if (number < 0)
+				return FALSE;
+			err = libusb_kernel_driver_active(pdev->libusb_handle, number);
 			log_libusb_result(urbdrc->log, WLOG_DEBUG, "libusb_kernel_driver_active", err);
-
-			if (err)
+			// compare to 1 explicitly because 1 means a kernel driver is active
+			if (err == 1)
 			{
-				err = libusb_detach_kernel_driver(pdev->libusb_handle, i);
+				err = libusb_detach_kernel_driver(pdev->libusb_handle, number);
 				log_libusb_result(urbdrc->log, WLOG_DEBUG, "libusb_detach_kernel_driver", err);
 			}
 		}
@@ -1171,18 +1251,22 @@ static BOOL libusb_udev_attach_kernel_driver(IUDEVICE* idev)
 	if (!pdev || !pdev->LibusbConfig || !pdev->libusb_handle || !pdev->urbdrc)
 		return FALSE;
 
-	for (int i = 0; i < pdev->LibusbConfig->bNumInterfaces && err != LIBUSB_ERROR_NO_DEVICE; i++)
+	for (unsigned i = 0; i < pdev->LibusbConfig->bNumInterfaces && err != LIBUSB_ERROR_NO_DEVICE;
+	     i++)
 	{
-		err = libusb_release_interface(pdev->libusb_handle, i);
+		const int number = func_get_interface_number(pdev->LibusbConfig, i);
+		if (number < 0)
+			return FALSE;
+		err = libusb_release_interface(pdev->libusb_handle, number);
 
 		log_libusb_result(pdev->urbdrc->log, WLOG_DEBUG, "libusb_release_interface", err);
 
 #ifndef _WIN32
 		if (err != LIBUSB_ERROR_NO_DEVICE)
 		{
-			err = libusb_attach_kernel_driver(pdev->libusb_handle, i);
+			err = libusb_attach_kernel_driver(pdev->libusb_handle, number);
 			log_libusb_result(pdev->urbdrc->log, WLOG_DEBUG, "libusb_attach_kernel_driver if=%d",
-			                  err, i);
+			                  err, number);
 		}
 #endif
 	}
@@ -1265,18 +1349,26 @@ static void libusb_udev_channel_closed(IUDEVICE* idev)
 		const uint8_t devNr = idev->get_dev_number(idev);
 		IWTSVirtualChannel* channel = nullptr;
 
-		if (pdev->channelManager)
-			channel = IFCALLRESULT(nullptr, pdev->channelManager->FindChannelById,
-			                       pdev->channelManager, pdev->channelID);
+		IUDEVMAN* udevman = pdev->urbdrc->udevman;
+		WINPR_ASSERT(udevman);
 
-		pdev->status |= URBDRC_DEVICE_CHANNEL_CLOSED;
-
-		if (channel)
+		udevman->loading_lock(udevman);
+		if ((pdev->status & URBDRC_DEVICE_CHANNEL_CLOSED) == 0)
 		{
-			const UINT rc = channel->Write(channel, 0, nullptr, nullptr);
-			if (rc != CHANNEL_RC_OK)
-				WLog_Print(urbdrc->log, WLOG_WARN, "channel->Write failed with %" PRIu32, rc);
+			if (pdev->channelManager)
+				channel = IFCALLRESULT(nullptr, pdev->channelManager->FindChannelById,
+				                       pdev->channelManager, pdev->channelID);
+
+			pdev->status |= URBDRC_DEVICE_CHANNEL_CLOSED;
+
+			if (channel)
+			{
+				const UINT rc = channel->Write(channel, 0, nullptr, nullptr);
+				if (rc != CHANNEL_RC_OK)
+					WLog_Print(urbdrc->log, WLOG_WARN, "channel->Write failed with %" PRIu32, rc);
+			}
 		}
+		udevman->loading_unlock(udevman);
 
 		if (!urbdrc->udevman->unregister_udevice(urbdrc->udevman, busNr, devNr))
 			WLog_Print(urbdrc->log, WLOG_WARN, "unregister_udevice failed for %d, %d", busNr,
@@ -1336,6 +1428,20 @@ static int libusb_udev_query_device_port_status(IUDEVICE* idev, UINT32* UsbdStat
 }
 
 WINPR_ATTR_NODISCARD
+static int libusb_udev_reset_device(IUDEVICE* idev)
+{
+	UDEVICE* pdev = (UDEVICE*)idev;
+
+	if (!pdev || !pdev->urbdrc)
+		return -1;
+
+	URBDRC_PLUGIN* urbdrc = pdev->urbdrc;
+	const int ret = libusb_reset_device(pdev->libusb_handle);
+	log_libusb_result(urbdrc->log, WLOG_DEBUG, "libusb_reset_device", ret);
+	return ret;
+}
+
+WINPR_ATTR_NODISCARD
 static int libusb_udev_isoch_transfer(IUDEVICE* idev, GENERIC_CHANNEL_CALLBACK* callback,
                                       UINT32 MessageId, UINT32 RequestId, UINT32 EndpointAddress,
                                       WINPR_ATTR_UNUSED UINT32 TransferFlags, UINT32 StartFrame,
@@ -1347,18 +1453,26 @@ static int libusb_udev_isoch_transfer(IUDEVICE* idev, GENERIC_CHANNEL_CALLBACK* 
 	int rc = 0;
 	UINT32 iso_packet_size = 0;
 	UDEVICE* pdev = (UDEVICE*)idev;
-	ASYNC_TRANSFER_USER_DATA* user_data = nullptr;
 	struct libusb_transfer* iso_transfer = nullptr;
-	URBDRC_PLUGIN* urbdrc = nullptr;
 	size_t outSize = (12ULL * NumberOfPackets);
 	uint32_t streamID = 0x40000000 | RequestId;
 
 	if (!pdev || !pdev->urbdrc)
 		return -1;
 
-	urbdrc = pdev->urbdrc;
-	user_data = async_transfer_user_data_new(idev, MessageId, 48, BufferSize, Buffer,
-	                                         outSize + 1024, NoAck, transferDir, cb, callback);
+	URBDRC_PLUGIN* urbdrc = pdev->urbdrc;
+
+	if ((NumberOfPackets > INT32_MAX) || (BufferSize > INT32_MAX))
+	{
+		WLog_Print(urbdrc->log, WLOG_ERROR,
+		           "[NumberOfPackets=%" PRIu32 ", BufferSize=%" PRIu32
+		           " ] out of bounds, maximum allowed is %d",
+		           NumberOfPackets, BufferSize, INT32_MAX);
+		return -1;
+	}
+
+	ASYNC_TRANSFER_USER_DATA* user_data = async_transfer_user_data_new(
+	    idev, MessageId, 48, BufferSize, Buffer, outSize + 1024, NoAck, transferDir, cb, callback);
 
 	if (!user_data)
 		return -1;
@@ -1459,14 +1573,16 @@ static int libusb_udev_bulk_or_interrupt_transfer(
 	UDEVICE* pdev = (UDEVICE*)idev;
 	const LIBUSB_ENDPOINT_DESCEIPTOR* ep_desc = nullptr;
 	struct libusb_transfer* transfer = nullptr;
-	URBDRC_PLUGIN* urbdrc = nullptr;
 	ASYNC_TRANSFER_USER_DATA* user_data = nullptr;
 	uint32_t streamID = 0x80000000 | RequestId;
 
 	if (!pdev || !pdev->LibusbConfig || !pdev->urbdrc)
 		return -1;
 
-	urbdrc = pdev->urbdrc;
+	if (BufferSize > INT32_MAX)
+		return -1;
+
+	URBDRC_PLUGIN* urbdrc = pdev->urbdrc;
 	user_data = async_transfer_user_data_new(idev, MessageId, 36, BufferSize, data, 0, NoAck,
 	                                         transferDir, cb, callback);
 
@@ -1659,20 +1775,24 @@ static void udev_free(IUDEVICE* idev)
 		log_libusb_result(urbdrc->log, WLOG_ERROR, "libusb_reset_device", rc);
 	}
 
-	/* HACK: We need to wait until the cancel transfer has been processed by
-	 * poll_libusb_events
-	 */
-	Sleep(100);
+	while (ArrayList_Count(udev->request_queue) > 0)
+	{
+		/* HACK: We need to wait until the cancel transfer has been processed by
+		 * poll_libusb_events
+		 */
+		Sleep(100);
+	}
 
 	/* release all interface and  attach kernel driver */
 	if (!udev->iface.attach_kernel_driver(idev))
 		WLog_Print(udev->urbdrc->log, WLOG_WARN, "attach_kernel_driver failed for device");
-	ArrayList_Free(udev->request_queue);
-	/* free the config descriptor that send from windows */
-	msusb_msconfig_free(udev->MsConfig);
 	libusb_unref_device(udev->libusb_dev);
 	libusb_close(udev->libusb_handle);
 	libusb_close(udev->hub_handle);
+
+	ArrayList_Free(udev->request_queue);
+	/* free the config descriptor that send from windows */
+	msusb_msconfig_free(udev->MsConfig);
 	free(udev->devDescriptor);
 	free(idev);
 }
@@ -1719,6 +1839,7 @@ static void udev_load_interface(UDEVICE* pdev)
 	pdev->iface.detach_kernel_driver = libusb_udev_detach_kernel_driver;
 	pdev->iface.attach_kernel_driver = libusb_udev_attach_kernel_driver;
 	pdev->iface.query_device_port_status = libusb_udev_query_device_port_status;
+	pdev->iface.reset_device = libusb_udev_reset_device;
 	pdev->iface.free = udev_free;
 }
 
@@ -1750,6 +1871,9 @@ static int udev_get_device_handle(URBDRC_PLUGIN* urbdrc, libusb_context* ctx, UD
 				libusb_unref_device(dev);
 				continue;
 			}
+
+			/* also detach a late-bound kernel driver when an interface is claimed */
+			(void)libusb_set_auto_detach_kernel_driver(pdev->libusb_handle, 1);
 
 			/* get port number */
 			error = libusb_get_port_numbers(dev, port_numbers, sizeof(port_numbers));

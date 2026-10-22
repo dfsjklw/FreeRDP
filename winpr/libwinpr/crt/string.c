@@ -460,10 +460,8 @@ static
 }
 
 /* _wcsrchr -> wcsrchr */
-#if defined(WITHOUT_WINPR_3x_DEPRECATED)
-static
-#endif
-    WCHAR* _wcsrchr(const WCHAR* str, WCHAR c)
+#if !defined(WITHOUT_WINPR_3x_DEPRECATED)
+WCHAR* _wcsrchr(const WCHAR* str, WCHAR c)
 {
 	union
 	{
@@ -485,6 +483,7 @@ static
 	cnv.cc = p;
 	return cnv.c;
 }
+#endif
 
 char* strtok_s(char* strToken, const char* strDelimit, char** context)
 {
@@ -781,6 +780,8 @@ size_t ConvertLineEndingToLF(char* str, size_t size)
 				break;
 		}
 	}
+	if (skip > 0)
+		str[size - skip] = '\0';
 	return size - skip;
 }
 
@@ -795,7 +796,7 @@ char* ConvertLineEndingToCRLF(const char* str, size_t* size)
 		return nullptr;
 
 	size_t linebreaks = 0;
-	for (size_t x = 0; x < s - 1; x++)
+	for (size_t x = 0; x < s; x++)
 	{
 		char c = str[x];
 		switch (c)
@@ -824,7 +825,7 @@ char* ConvertLineEndingToCRLF(const char* str, size_t* size)
 				break;
 			case '\n':
 				/* Do not duplicate existing \r\n sequences */
-				if ((x > 0) && (str[x - 1] != '\r'))
+				if ((x == 0) || (str[x - 1] != '\r'))
 				{
 					cnv[pos++] = '\r';
 					cnv[pos++] = '\n';
@@ -930,7 +931,7 @@ WCHAR* wcsndup(const WCHAR* s, size_t n)
 	return copy;
 }
 
-char* winpr_strnstr(char* haystack, const char* needle, size_t hlen)
+char* winpr_strnstr(const char* haystack, const char* needle, size_t hlen)
 {
 	WINPR_ASSERT(haystack || (hlen == 0));
 	WINPR_ASSERT(needle);
@@ -943,12 +944,12 @@ char* winpr_strnstr(char* haystack, const char* needle, size_t hlen)
 	const size_t needle_len = strlen(needle);
 
 	if (0 == needle_len)
-		return haystack;
+		return WINPR_CAST_CONST_PTR_AWAY(haystack, char*);
 
 	for (; (*haystack != '\0') && (hlen >= needle_len); haystack++, hlen--)
 	{
 		if ((haystack[0] == needle[0]) && (0 == strncmp(haystack, needle, needle_len)))
-			return haystack;
+			return WINPR_CAST_CONST_PTR_AWAY(haystack, char*);
 	}
 	return nullptr;
 #endif
@@ -994,7 +995,7 @@ WCHAR* winpr_wcsnchr(const WCHAR* str, size_t charLen, WCHAR c)
 
 	while (p != end)
 	{
-		const WCHAR wc = winpr_Data_Get_UINT16(p);
+		const WCHAR wc = *p;
 		if (wc == c)
 		{
 			union
@@ -1027,10 +1028,146 @@ WCHAR* winpr_wcsnrchr(const WCHAR* str, size_t charLen, WCHAR c)
 	cnv.cw = nullptr;
 	while (p != end)
 	{
-		const WCHAR wc = winpr_Data_Get_UINT16(p);
+		const WCHAR wc = *p;
 		if (wc == c)
 			cnv.cw = p;
 		p++;
 	}
 	return cnv.w;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL validHostChar(char c)
+{
+	if ((c >= 'a') && (c <= 'z'))
+		return TRUE;
+	if ((c >= 'A') && (c <= 'Z'))
+		return TRUE;
+	if ((c >= '0') && (c <= '9'))
+		return TRUE;
+
+	switch (c)
+	{
+		case '-':
+		case '.':
+			return TRUE;
+		default:
+			return FALSE;
+	}
+}
+
+BOOL winpr_str_is_valid_hostname(const char* str)
+{
+	if (!str)
+		return FALSE;
+	/* do a limited strnlen with DNS max length + 1, so we can abort early.
+	 */
+	const size_t len = strnlen(str, 256);
+	return winpr_str_is_valid_hostnameN(str, len);
+}
+
+BOOL winpr_str_is_valid_hostnameN(const char* str, size_t len)
+{
+	if (!str || (len == 0))
+	{
+		WLog_VRB(TAG, "hostname %s [%" PRIuz "] is too short", str, len);
+		return FALSE;
+	}
+
+	if (len > 255)
+	{
+		WLog_VRB(TAG, "hostname %s [%" PRIuz "] is too long", str, len);
+		return FALSE;
+	}
+
+	// may not start or end with dot
+	if (str[0] == '.')
+	{
+		WLog_VRB(TAG, "hostname %s [%" PRIuz "] starts with a dot", str, len);
+		return FALSE;
+	}
+	if (str[len - 1] == '.')
+	{
+		WLog_VRB(TAG, "hostname %s [%" PRIuz "] starts ends a dot", str, len);
+		return FALSE;
+	}
+
+	size_t segmentCount = 1;
+	size_t segment = 0;
+	for (size_t x = 0; x < len; x++)
+	{
+		char c = str[x];
+		if (!validHostChar(c))
+		{
+			WLog_VRB(TAG, "hostname %s [%" PRIuz "] invalid character %c at %" PRIuz, str, len, c,
+			         x);
+			return FALSE;
+		}
+
+		if (c == '.')
+		{
+			segmentCount++;
+			segment = 0;
+
+			// may not start with dot
+			if (x == 0)
+			{
+				WLog_VRB(TAG, "hostname %s [%" PRIuz "] segment starts with a dot", str, len);
+				return FALSE;
+			}
+			// filter dotdot
+			else if (str[x - 1] == c)
+			{
+				WLog_VRB(TAG, "hostname %s [%" PRIuz "] segment contains dotdot", str, len);
+				return FALSE;
+			}
+			// segments may not end with a hyphen
+			else if (str[x - 1] == '-')
+			{
+				WLog_VRB(TAG, "hostname %s [%" PRIuz "] segment ends with a hyphen", str, len);
+				return FALSE;
+			}
+		}
+		else
+		{
+			segment++;
+			if (segment > 63)
+			{
+				WLog_VRB(TAG, "hostname %s [%" PRIuz "] segment longer than 63 characters", str,
+				         len);
+				return FALSE;
+			}
+
+			// - may not occur as first in segment
+			if (c == '-')
+			{
+				// segments may not start with a hyphen
+				if ((x == 0) || (str[x - 1] == '.'))
+				{
+					WLog_VRB(TAG, "hostname %s [%" PRIuz "] segment starts with a hyphen", str,
+					         len);
+					return FALSE;
+				}
+			}
+		}
+	}
+
+	// segments may not end with a hyphen
+	if (str[len - 1] == '-')
+	{
+		WLog_VRB(TAG, "hostname %s [%" PRIuz "] segment ends with a hyphen", str, len);
+		return FALSE;
+	}
+
+	// last segment may not contain a hyphen
+	if (segmentCount > 1)
+	{
+		if (segment < 2)
+		{
+			WLog_VRB(TAG, "hostname %s [%" PRIuz "] TLD segment too short", str, len);
+			return FALSE;
+		}
+	}
+
+	return TRUE;
 }

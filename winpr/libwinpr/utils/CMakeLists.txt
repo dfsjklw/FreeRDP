@@ -25,6 +25,11 @@ if(WITH_DEBUG_UTILS_CMDLINE_DUMP)
   winpr_definition_add(WITH_DEBUG_UTILS_CMDLINE_DUMP)
 endif()
 
+set(STREAMPOOL_SIZE_LIMIT "0x1000000"
+    CACHE STRING "Size limit in bytes enforced for streams returned to the pool. Larger streams are shrunk"
+)
+winpr_definition_add(-DSTREAMPOOL_SIZE_LIMIT=${STREAMPOOL_SIZE_LIMIT})
+
 option(WITH_DEBUG_STREAMPOOL "build with extensive streampool logging" OFF)
 if(WITH_STREAMPOOL_DEBUG)
   message(WARNING "WITH_STREAMPOOL_DEBUG was renamed to WITH_DEBUG_STREAMPOOL")
@@ -74,7 +79,7 @@ endif()
 
 option(WINPR_UTILS_IMAGE_JPEG "Add Jpeg <--> BMP conversion support to clipboard" OFF)
 if(WINPR_UTILS_IMAGE_JPEG)
-  find_package(libjpeg-turbo)
+  find_package(libjpeg-turbo QUIET)
   if(libjpeg-turbo_FOUND)
     set_target_properties(libjpeg-turbo::jpeg PROPERTIES IMPORTED_GLOBAL TRUE)
     winpr_library_add_private(libjpeg-turbo::jpeg)
@@ -155,6 +160,7 @@ set(ASN1_SRCS asn1/asn1.c)
 
 set(SRCS
     atexit.c
+    i18n.c
     ini.c
     sam.c
     ntlm.c
@@ -167,7 +173,20 @@ set(SRCS
     winpr.c
     cmdline.c
     ssl.c
+    config-readers.c
 )
+
+option(WITH_WINPR_I18N "Enable gettext localization support in WinPR" OFF)
+if(WITH_WINPR_I18N)
+  find_package(Intl REQUIRED)
+  if(TARGET Intl::Intl)
+    set_property(TARGET Intl::Intl PROPERTY IMPORTED_GLOBAL TRUE)
+    winpr_library_add_public(Intl::Intl)
+  else()
+    winpr_system_include_directory_add(${Intl_INCLUDE_DIRS})
+    winpr_library_add_public(${Intl_LIBRARIES})
+  endif()
+endif()
 
 if(ANDROID)
   list(APPEND SRCS android.h android.c)
@@ -262,6 +281,6 @@ if(WIN32)
   winpr_library_add_public(dbghelp)
 endif()
 
-if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
+if(BUILD_TESTING)
   add_subdirectory(test)
 endif()

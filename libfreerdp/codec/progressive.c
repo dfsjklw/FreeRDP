@@ -1163,6 +1163,15 @@ static inline INT16 progressive_rfx_srl_read(RFX_PROGRESSIVE_UPGRADE_STATE* WINP
 
 	while (mag < max)
 	{
+		/* Past its end the stream only yields '0' bits, the unary code would never terminate.
+		 * Compare position and length directly, earlier unchecked reads may already have moved
+		 * position past length and BitStream_GetRemainingLength would wrap. */
+		if (bs->position >= bs->length)
+		{
+			mag = max;
+			break;
+		}
+
 		const UINT32 bit = (bs->accumulator & 0x80000000) ? 1 : 0;
 		BitStream_Shift(bs, 1);
 
@@ -2341,6 +2350,7 @@ static inline SSIZE_T progressive_parse_block(PROGRESSIVE_CONTEXT* WINPR_RESTRIC
 	return rc;
 }
 
+WINPR_ATTR_NODISCARD
 static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
                                 PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
                                 BYTE* WINPR_RESTRICT pDstData, UINT32 DstFormat, UINT32 nDstStep,
@@ -2349,23 +2359,34 @@ static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
                                 REGION16* WINPR_RESTRICT invalidRegion)
 {
 	BOOL rc = FALSE;
+
+	if ((nXDst > UINT16_MAX) || (nYDst > UINT16_MAX))
+		return FALSE;
+
 	REGION16 clippingRects = WINPR_C_ARRAY_INIT;
 	region16_init(&clippingRects);
-
 	for (UINT32 i = 0; i < region->numRects; i++)
 	{
 		RECTANGLE_16 clippingRect = WINPR_C_ARRAY_INIT;
 		const RFX_RECT* rect = &(region->rects[i]);
 
-		clippingRect.left = (UINT16)nXDst + rect->x;
-		clippingRect.top = (UINT16)nYDst + rect->y;
-		clippingRect.right = clippingRect.left + rect->width;
-		clippingRect.bottom = clippingRect.top + rect->height;
+		const UINT32 cx = nXDst + rect->x;
+		const UINT32 cy = nYDst + rect->y;
+		if ((cx > UINT16_MAX) || (cy > UINT16_MAX))
+			goto fail;
+
+		clippingRect.left = (UINT16)cx;
+		clippingRect.top = (UINT16)cy;
+
+		const UINT32 cr = 1u * clippingRect.left + rect->width;
+		const UINT32 cb = 1u * clippingRect.top + rect->height;
+		if ((cr > UINT16_MAX) || (cb > UINT16_MAX))
+			goto fail;
+
+		clippingRect.right = (UINT16)cr;
+		clippingRect.bottom = (UINT16)cb;
 		if (!region16_union_rect(&clippingRects, &clippingRects, &clippingRect))
-		{
-			region16_uninit(&clippingRects);
-			return FALSE;
-		}
+			goto fail;
 	}
 
 	for (UINT32 i = 0; i < surface->numUpdatedTiles; i++)
@@ -2382,54 +2403,59 @@ static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
 		WINPR_ASSERT(tile);
 
 		const UINT32 dl = nXDst + tile->x;
+		if (dl > UINT16_MAX - 64)
+			goto fail;
 		updateRect.left = WINPR_ASSERTING_INT_CAST(UINT16, dl);
 
 		const UINT32 dt = nYDst + tile->y;
+		if (dt > UINT16_MAX - 64)
+			goto fail;
 		updateRect.top = WINPR_ASSERTING_INT_CAST(UINT16, dt);
 		updateRect.right = updateRect.left + 64;
 		updateRect.bottom = updateRect.top + 64;
 
 		REGION16 updateRegion = WINPR_C_ARRAY_INIT;
 		region16_init(&updateRegion);
+		BOOL success = FALSE;
 		if (!region16_intersect_rect(&updateRegion, &clippingRects, &updateRect))
-		{
-			region16_uninit(&updateRegion);
-			goto fail;
-		}
+			goto loop_end;
+
 		updateRects = region16_rects(&updateRegion, &nbUpdateRects);
 
 		for (UINT32 j = 0; j < nbUpdateRects; j++)
 		{
 			const RECTANGLE_16* rect = &updateRects[j];
 			if (rect->left < updateRect.left)
-				goto fail;
+				goto loop_end;
 			const UINT32 nXSrc = rect->left - updateRect.left;
 			const UINT32 nYSrc = rect->top - updateRect.top;
 			const UINT32 width = rect->right - rect->left;
 			const UINT32 height = rect->bottom - rect->top;
 
 			if (rect->left + width > surface->width)
-				goto fail;
+				goto loop_end;
 			if (rect->top + height > surface->height)
-				goto fail;
+				goto loop_end;
 			const BOOL res = freerdp_image_copy_no_overlap(
 			    pDstData, DstFormat, nDstStep, rect->left, rect->top, width, height, tile->data,
 			    progressive->format, tile->stride, nXSrc, nYSrc, nullptr, FREERDP_KEEP_DST_ALPHA);
 			if (!res)
-				goto fail;
+				goto loop_end;
 
 			if (invalidRegion)
 			{
 				if (!region16_union_rect(invalidRegion, invalidRegion, rect))
-				{
-					region16_uninit(&updateRegion);
-					goto fail;
-				}
+					goto loop_end;
 			}
 		}
 
-		region16_uninit(&updateRegion);
 		tile->dirty = FALSE;
+		success = TRUE;
+
+	loop_end:
+		region16_uninit(&updateRegion);
+		if (!success)
+			goto fail;
 	}
 
 	rc = TRUE;

@@ -396,6 +396,12 @@ static state_run_t multitransport_client_request(rdpMultitransport* multi, UINT3
 		return multitransport_decline(multi, reqId);
 	}
 
+	if (!freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransportUdp))
+	{
+		WLog_DBG(TAG, "declining UDP, switching transport disabled (/multitransport:tcp-only)");
+		return multitransport_decline(multi, reqId);
+	}
+
 	if (!freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransport) ||
 	    !(freerdp_settings_get_uint32(settings, FreeRDP_MultitransportFlags) &
 	      TRANSPORT_TYPE_UDP_FECR))
@@ -732,6 +738,24 @@ static state_run_t multitransport_server_handle_response(rdpMultitransport* mult
 {
 	WINPR_ASSERT(multi);
 	rdpRdp* rdp = multi->rdp;
+
+	/* Only the answer to the request sent in MULTITRANSPORT_BOOTSTRAPPING_REQUEST continues the
+	 * connection sequence. The message channel stays open for the whole session, a response in
+	 * any other state must not restart the capability exchange. */
+	if (rdp_get_state(rdp) != CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_RESPONSE)
+	{
+		WLog_WARN(TAG, "ignoring multi-transport response in state %s, expected %s",
+		          rdp_get_state_string(rdp),
+		          rdp_state_string(CONNECTION_STATE_MULTITRANSPORT_BOOTSTRAPPING_RESPONSE));
+		return STATE_RUN_FAILED;
+	}
+
+	if (reqId != multi->reliableReqId)
+	{
+		WLog_WARN(
+		    TAG, "multi-transport response for request %" PRIu32 ", expected %" PRIu32 ", ignoring",
+		    reqId, multi->reliableReqId);
+	}
 
 	if (!rdp_server_transition_to_state(rdp, CONNECTION_STATE_CAPABILITIES_EXCHANGE_DEMAND_ACTIVE))
 		return STATE_RUN_FAILED;

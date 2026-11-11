@@ -282,6 +282,9 @@ BOOL freerdp_settings_get_bool(WINPR_ATTR_UNUSED const rdpSettings* settings,
 		case FreeRDP_GfxCodecAV1:
 			return settings->GfxCodecAV1;
 
+		case FreeRDP_GfxCodecAV2:
+			return settings->GfxCodecAV2;
+
 		case FreeRDP_GfxH264:
 			return settings->GfxH264;
 
@@ -572,6 +575,9 @@ BOOL freerdp_settings_get_bool(WINPR_ATTR_UNUSED const rdpSettings* settings,
 
 		case FreeRDP_SupportMultitransport:
 			return settings->SupportMultitransport;
+
+		case FreeRDP_SupportMultitransportUdp:
+			return settings->SupportMultitransportUdp;
 
 		case FreeRDP_SupportSSHAgentChannel:
 			return settings->SupportSSHAgentChannel;
@@ -971,6 +977,10 @@ BOOL freerdp_settings_set_bool(WINPR_ATTR_UNUSED rdpSettings* settings,
 			settings->GfxCodecAV1 = cnv.c;
 			break;
 
+		case FreeRDP_GfxCodecAV2:
+			settings->GfxCodecAV2 = cnv.c;
+			break;
+
 		case FreeRDP_GfxH264:
 			settings->GfxH264 = cnv.c;
 			break;
@@ -1357,6 +1367,10 @@ BOOL freerdp_settings_set_bool(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_SupportMultitransport:
 			settings->SupportMultitransport = cnv.c;
+			break;
+
+		case FreeRDP_SupportMultitransportUdp:
+			settings->SupportMultitransportUdp = cnv.c;
 			break;
 
 		case FreeRDP_SupportSSHAgentChannel:
@@ -1794,6 +1808,9 @@ UINT32 freerdp_settings_get_uint32(WINPR_ATTR_UNUSED const rdpSettings* settings
 		case FreeRDP_GfxCodecAV1Profile:
 			return settings->GfxCodecAV1Profile;
 
+		case FreeRDP_GfxCodecAV2Profile:
+			return settings->GfxCodecAV2Profile;
+
 		case FreeRDP_GlyphSupportLevel:
 			return settings->GlyphSupportLevel;
 
@@ -1898,6 +1915,9 @@ UINT32 freerdp_settings_get_uint32(WINPR_ATTR_UNUSED const rdpSettings* settings
 
 		case FreeRDP_RdpVersion:
 			return settings->RdpVersion;
+
+		case FreeRDP_RdstlsEnabledModes:
+			return settings->RdstlsEnabledModes;
 
 		case FreeRDP_ReceivedCapabilitiesSize:
 			return settings->ReceivedCapabilitiesSize;
@@ -2264,6 +2284,10 @@ BOOL freerdp_settings_set_uint32(WINPR_ATTR_UNUSED rdpSettings* settings,
 			settings->GfxCodecAV1Profile = cnv.c;
 			break;
 
+		case FreeRDP_GfxCodecAV2Profile:
+			settings->GfxCodecAV2Profile = cnv.c;
+			break;
+
 		case FreeRDP_GlyphSupportLevel:
 			settings->GlyphSupportLevel = cnv.c;
 			break;
@@ -2402,6 +2426,10 @@ BOOL freerdp_settings_set_uint32(WINPR_ATTR_UNUSED rdpSettings* settings,
 
 		case FreeRDP_RdpVersion:
 			settings->RdpVersion = cnv.c;
+			break;
+
+		case FreeRDP_RdstlsEnabledModes:
+			settings->RdstlsEnabledModes = cnv.c;
 			break;
 
 		case FreeRDP_ReceivedCapabilitiesSize:

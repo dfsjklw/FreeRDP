@@ -808,6 +808,29 @@ BOOL freerdp_settings_check_client_after_preconnect(const rdpSettings* settings)
 		    log, level,
 		    "Provide at least the following log lines detailing your monitor configuration:");
 		log_monitor_configuration(settings, log, level);
+		rc = FALSE;
+	}
+
+	if (freerdp_settings_get_bool(settings, FreeRDP_GatewayEnabled))
+	{
+		const char* host = freerdp_settings_get_string(settings, FreeRDP_GatewayHostname);
+		if (!host)
+		{
+			WLog_Print(log, WLOG_ERROR,
+			           "Inconsistent settings: Gateway support enabled, but no gateway provided.");
+			rc = FALSE;
+		}
+	}
+
+	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteApplicationMode))
+	{
+		if (freerdp_settings_get_bool(settings, FreeRDP_SpanMonitors))
+		{
+			WLog_Print(
+			    log, WLOG_ERROR,
+			    "Inconsistent settings: RemoteApplicationMode and SpanMonitors are incompatible.");
+			rc = FALSE;
+		}
 	}
 
 	return rc;
@@ -894,6 +917,8 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 		if (!res)
 			goto out_fail;
 	}
+	if (!freerdp_settings_set_uint32(settings, FreeRDP_RdstlsEnabledModes, UINT32_MAX))
+		goto out_fail;
 	if (!server && !remote)
 	{
 		if (!freerdp_settings_set_string(settings, FreeRDP_GatewayHttpUserAgent,
@@ -1097,23 +1122,15 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	if (!freerdp_settings_set_pointer_len(settings, FreeRDP_MonitorIds, nullptr, 0))
 		goto out_fail;
 
-	{
-		UINT32 multitransportFlags = TRANSPORT_TYPE_UDP_FECR;
-#if defined(WITH_RDPEUDP)
-		/* A client with UDP multitransport implements Soft-Sync (drdynvc), a server does not. */
-		if (!server)
-			multitransportFlags |= SOFTSYNC_TCP_TO_UDP;
-		/* A server has no UDP side, so it offers no tunnel: it waits for the client's Initiate
-		 * Multitransport Response, which a client that tries the tunnel only sends once the tunnel
-		 * failed. */
-		else
-			multitransportFlags = 0;
-#endif
-		if (!freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags,
-		                                 multitransportFlags))
-			goto out_fail;
-	}
+	if (!freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags,
+	                                 TRANSPORT_TYPE_UDP_FECR))
+		goto out_fail;
+	/* REDIRECTION_VERSION6 needs multitransport advertised. A client uses UDP only when
+	 * SupportMultitransportUdp is set (/multitransport:udp) and otherwise declines the server's
+	 * Initiate Multitransport Requests, as a client built without UDP does. */
 	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, TRUE))
+		goto out_fail;
+	if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, TRUE))
 		goto out_fail;
 
 	if (!settings_init_computer_name(settings))
@@ -1279,6 +1296,8 @@ rdpSettings* freerdp_settings_new(DWORD flags)
 	    !freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, FALSE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV1, TRUE) ||
 	    !freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV1Profile, 1) ||
+	    !freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV2, TRUE) ||
+	    !freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV2Profile, 1) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_GfxSendQoeAck, FALSE) ||
 	    !freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, TRUE))
 		goto out_fail;
@@ -1899,10 +1918,26 @@ BOOL freerdp_settings_enforce_consistency(rdpSettings* settings)
 		settings->OrderSupportFlags |= ORDER_FLAGS_EXTRA_SUPPORT;
 	}
 
-	if (settings->FrameMarkerCommandEnabled)
+	if (freerdp_settings_get_bool(settings, FreeRDP_FrameMarkerCommandEnabled))
 	{
 		settings->OrderSupportFlagsEx |= ALTSEC_FRAME_MARKER_SUPPORT;
 		settings->OrderSupportFlags |= ORDER_FLAGS_EXTRA_SUPPORT;
+	}
+
+	/* Try to fix usage mistakes here.
+	 * When a gateway is requested but no host is given deactivate it.
+	 * Be loud about this and log warnings.
+	 */
+	if (freerdp_settings_get_bool(settings, FreeRDP_GatewayEnabled))
+	{
+		const char* host = freerdp_settings_get_string(settings, FreeRDP_GatewayHostname);
+		if (utils_str_is_empty(host))
+		{
+			if (!freerdp_settings_set_bool(settings, FreeRDP_GatewayEnabled, FALSE))
+				return FALSE;
+			WLog_WARN(TAG,
+			          "Gateway enabled but GatewayHostname is empty, deactivating gateway support");
+		}
 	}
 	return TRUE;
 }

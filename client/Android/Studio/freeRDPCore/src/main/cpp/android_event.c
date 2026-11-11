@@ -15,31 +15,61 @@
 #include <winpr/crt.h>
 
 #include <freerdp/freerdp.h>
-#include <freerdp/log.h>
 #include <freerdp/client.h>
+#include <freerdp/input.h>
+#include <freerdp/log.h>
 
 #define TAG CLIENT_TAG("android")
 
 #include "android_freerdp.h"
 #include "android_cliprdr.h"
 
-BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event)
+/* Merges a pure move into a pure move still waiting at the tail of the queue */
+WINPR_ATTR_NODISCARD
+static BOOL android_coalesce_cursor_move(ANDROID_EVENT_QUEUE* queue, const ANDROID_EVENT* event)
 {
-	androidContext* aCtx = (androidContext*)inst->context;
-
-	WINPR_ASSERT(aCtx);
+	WINPR_ASSERT(queue);
 	WINPR_ASSERT(event);
 
+	if ((queue->count < 1) || (event->type != EVENT_TYPE_CURSOR))
+		return FALSE;
+
+	const ANDROID_EVENT_CURSOR* cursor = (const ANDROID_EVENT_CURSOR*)event;
+	if (cursor->flags != PTR_FLAGS_MOVE)
+		return FALSE;
+
+	ANDROID_EVENT* last = queue->events[queue->count - 1];
+	if (!last || (last->type != EVENT_TYPE_CURSOR))
+		return FALSE;
+
+	ANDROID_EVENT_CURSOR* lastCursor = (ANDROID_EVENT_CURSOR*)last;
+	if (lastCursor->flags != PTR_FLAGS_MOVE)
+		return FALSE;
+
+	lastCursor->x = cursor->x;
+	lastCursor->y = cursor->y;
+	return TRUE;
+}
+
+BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event)
+{
+	if (!inst || !inst->context || !event)
+		return FALSE;
+
+	androidContext* aCtx = (androidContext*)inst->context;
 	ANDROID_EVENT_QUEUE* queue = aCtx->event_queue;
+	if (!queue)
+		return FALSE;
 
-	WINPR_ASSERT(queue);
-	WINPR_ASSERT(queue->lockInitialized);
-
-	BOOL rc = FALSE;
-
-	/* The RDP thread pops from the same queue, so the capacity check, the reallocation and
-	 * the append must all happen under the lock. */
 	EnterCriticalSection(&queue->lock);
+
+	if (android_coalesce_cursor_move(queue, event))
+	{
+		/* the queued move is still pending, no need to signal */
+		LeaveCriticalSection(&queue->lock);
+		android_event_free(event);
+		return TRUE;
+	}
 
 	if (queue->count >= queue->size)
 	{
@@ -47,53 +77,56 @@ BOOL android_push_event(freerdp* inst, ANDROID_EVENT* event)
 		do
 		{
 			if (new_size >= SIZE_MAX - 128ull)
-				goto out;
+			{
+				LeaveCriticalSection(&queue->lock);
+				return FALSE;
+			}
 
 			new_size += 128ull;
-		} while (new_size <= (size_t)queue->count);
-
+		} while (new_size <= queue->count);
 		void* new_events = realloc((void*)queue->events, sizeof(ANDROID_EVENT*) * new_size);
 
 		if (!new_events)
-			goto out;
+		{
+			LeaveCriticalSection(&queue->lock);
+			return FALSE;
+		}
 
 		queue->events = (ANDROID_EVENT**)new_events;
 		queue->size = new_size;
 	}
 
-	queue->events[(queue->count)++] = event;
-	rc = SetEvent(queue->isSet);
-
-out:
+	queue->events[queue->count++] = event;
 	LeaveCriticalSection(&queue->lock);
-	return rc;
+
+	/* the queue owns the event now, the caller must not free it */
+	if (!SetEvent(queue->isSet))
+		WLog_WARN(TAG, "SetEvent failed");
+	return TRUE;
 }
 
+WINPR_ATTR_NODISCARD
 static ANDROID_EVENT* android_pop_event(ANDROID_EVENT_QUEUE* queue)
 {
 	ANDROID_EVENT* event = nullptr;
 
 	WINPR_ASSERT(queue);
-	WINPR_ASSERT(queue->lockInitialized);
-
-	EnterCriticalSection(&queue->lock);
 
 	if (queue->count < 1)
-		goto out;
+		return nullptr;
 
 	event = queue->events[0];
 	(queue->count)--;
 
-	for (size_t i = 0; i < (size_t)queue->count; i++)
+	for (size_t i = 0; i < queue->count; i++)
 	{
 		queue->events[i] = queue->events[i + 1];
 	}
 
-out:
-	LeaveCriticalSection(&queue->lock);
 	return event;
 }
 
+WINPR_ATTR_NODISCARD
 static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 {
 	rdpContext* context;
@@ -104,23 +137,17 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 	context = inst->context;
 	WINPR_ASSERT(context);
 
-	while (true)
+	for (;;)
 	{
 		BOOL rc = FALSE;
 		androidContext* afc = (androidContext*)context;
+
+		EnterCriticalSection(&queue->lock);
 		ANDROID_EVENT* event = android_pop_event(queue);
+		LeaveCriticalSection(&queue->lock);
 
 		if (!event)
-		{
-			/* Queue drained: clear the wake up signal. A push racing with us either
-			 * happened before this check (queue not empty, signal stays set) or sets the
-			 * event again afterwards, so no contact can get stranded. */
-			EnterCriticalSection(&queue->lock);
-			if (queue->count == 0)
-				(void)ResetEvent(queue->isSet);
-			LeaveCriticalSection(&queue->lock);
 			break;
-		}
 
 		switch (event->type)
 		{
@@ -142,12 +169,37 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 			}
 			break;
 
+			case EVENT_TYPE_KEY_AS_UNICODE:
+			{
+				ANDROID_EVENT_KEY_AS_UNICODE* key_event = (ANDROID_EVENT_KEY_AS_UNICODE*)event;
+
+				/* The Java side still sends key combinations as virtual keys, so for now no Ctrl,
+				 * Alt or Win is in the mask here. */
+				rc = freerdp_client_send_key_as_unicode(&afc->common, key_event->flags,
+				                                        key_event->str, key_event->scancode,
+				                                        key_event->modmask);
+			}
+			break;
+
 			case EVENT_TYPE_CURSOR:
 			{
 				ANDROID_EVENT_CURSOR* cursor_event = (ANDROID_EVENT_CURSOR*)event;
 
 				rc = freerdp_input_send_mouse_event(context->input, cursor_event->flags,
 				                                    cursor_event->x, cursor_event->y);
+			}
+			break;
+
+			case EVENT_TYPE_TOUCH:
+			{
+				ANDROID_EVENT_TOUCH* touch_event = (ANDROID_EVENT_TOUCH*)event;
+
+				/* freerdp_client_handle_touch() forwards the contact through the RDPEI
+				 * (MS-RDPINPUT) channel and falls back to mouse emulation when the remote
+				 * does not support native touch input. */
+				rc = freerdp_client_handle_touch(&afc->common, touch_event->flags,
+				                                 touch_event->contactId, touch_event->pressure,
+				                                 touch_event->x, touch_event->y);
 			}
 			break;
 
@@ -167,36 +219,24 @@ static BOOL android_process_event(ANDROID_EVENT_QUEUE* queue, freerdp* inst)
 			}
 			break;
 
-			case EVENT_TYPE_TOUCH:
-			{
-				ANDROID_EVENT_TOUCH* touch_event = (ANDROID_EVENT_TOUCH*)event;
-
-				/* freerdp_client_handle_touch() forwards the contact through the
-				 * RDPEI (MS-RDPINPUT) channel and falls back to mouse emulation
-				 * when the remote does not support native touch input. */
-				rc = freerdp_client_handle_touch(&afc->common, touch_event->flags,
-				                                 touch_event->contactId, touch_event->pressure,
-				                                 touch_event->x, touch_event->y);
-			}
-			break;
-
 			case EVENT_TYPE_DISCONNECT:
 			default:
 				break;
 		}
 
+		/* A failing touch event (contact bookkeeping mismatch and similar) must never tear
+		 * down the session, so remember the type before the event is freed. */
 		const BOOL isTouch = (event->type == EVENT_TYPE_TOUCH);
 		android_event_free(event);
 
 		if (!rc)
 		{
-			/* A failing touch event (e.g. contact bookkeeping mismatch) must never tear
-			 * down the session, drop it instead. */
 			if (isTouch)
 			{
 				WLog_WARN(TAG, "Failed to handle touch event, dropping it");
 				continue;
 			}
+
 			return FALSE;
 		}
 	}
@@ -233,8 +273,9 @@ BOOL android_check_handle(freerdp* inst)
 
 	if (WaitForSingleObject(aCtx->event_queue->isSet, 0) == WAIT_OBJECT_0)
 	{
-		/* android_process_event() resets the signal once the queue is drained, so an
-		 * event pushed while we are processing is never lost. */
+		if (!ResetEvent(aCtx->event_queue->isSet))
+			return FALSE;
+
 		if (!android_process_event(aCtx->event_queue, inst))
 			return FALSE;
 	}
@@ -275,6 +316,34 @@ ANDROID_EVENT_KEY* android_event_unicodekey_new(UINT16 flags, UINT16 key)
 }
 
 static void android_event_unicodekey_free(ANDROID_EVENT_KEY* event)
+{
+	free(event);
+}
+
+ANDROID_EVENT_KEY_AS_UNICODE* android_event_key_as_unicode_new(UINT16 flags, UINT32 scancode,
+                                                               const WCHAR* wstr, size_t wlen,
+                                                               UINT32 modmask)
+{
+	ANDROID_EVENT_KEY_AS_UNICODE* event =
+	    (ANDROID_EVENT_KEY_AS_UNICODE*)calloc(1, sizeof(ANDROID_EVENT_KEY_AS_UNICODE));
+
+	if (!event)
+		return nullptr;
+
+	event->type = EVENT_TYPE_KEY_AS_UNICODE;
+	event->flags = flags;
+	event->scancode = scancode;
+	event->modmask = modmask;
+
+	/* One character, at most a surrogate pair, fits str. Anything else leaves it empty, which
+	 * tells freerdp_client_send_key_as_unicode to send the scancode. */
+	if (wstr && (wlen > 0) && (wlen <= 2) &&
+	    (ConvertWCharNToUtf8(wstr, wlen, event->str, ARRAYSIZE(event->str)) < 0))
+		memset(event->str, 0, sizeof(event->str));
+	return event;
+}
+
+static void android_event_key_as_unicode_free(ANDROID_EVENT_KEY_AS_UNICODE* event)
 {
 	free(event);
 }
@@ -413,13 +482,21 @@ BOOL android_event_queue_init(freerdp* inst)
 	if (!queue->events)
 	{
 		WLog_ERR(TAG, "android_event_queue_init: memory allocation failed");
-		(void)CloseHandle(queue->isSet);
+		if (!CloseHandle(queue->isSet))
+			WLog_WARN(TAG, "CloseHandle failed");
 		free(queue);
 		return FALSE;
 	}
 
-	InitializeCriticalSection(&queue->lock);
-	queue->lockInitialized = TRUE;
+	if (!InitializeCriticalSectionAndSpinCount(&queue->lock, 4000))
+	{
+		WLog_ERR(TAG, "android_event_queue_init: failed to initialize lock");
+		free((void*)queue->events);
+		if (!CloseHandle(queue->isSet))
+			WLog_WARN(TAG, "CloseHandle failed");
+		free(queue);
+		return FALSE;
+	}
 
 	aCtx->event_queue = queue;
 	return TRUE;
@@ -438,32 +515,26 @@ void android_event_queue_uninit(freerdp* inst)
 
 	if (queue)
 	{
+		aCtx->event_queue = nullptr;
+
 		if (queue->isSet)
 		{
-			(void)CloseHandle(queue->isSet);
+			if (!CloseHandle(queue->isSet))
+				WLog_WARN(TAG, "CloseHandle failed");
 			queue->isSet = nullptr;
-		}
-
-		/* events that were never processed are freed here, they used to leak */
-		if (queue->lockInitialized)
-		{
-			ANDROID_EVENT* event;
-
-			while ((event = android_pop_event(queue)) != nullptr)
-				android_event_free(event);
-
-			DeleteCriticalSection(&queue->lock);
-			queue->lockInitialized = FALSE;
 		}
 
 		if (queue->events)
 		{
-			free(queue->events);
+			for (size_t i = 0; i < queue->count; i++)
+				android_event_free(queue->events[i]);
+			free((void*)queue->events);
 			queue->events = nullptr;
 			queue->size = 0;
 			queue->count = 0;
 		}
 
+		DeleteCriticalSection(&queue->lock);
 		free(queue);
 	}
 }
@@ -481,6 +552,10 @@ void android_event_free(ANDROID_EVENT* event)
 
 		case EVENT_TYPE_KEY_UNICODE:
 			android_event_unicodekey_free((ANDROID_EVENT_KEY*)event);
+			break;
+
+		case EVENT_TYPE_KEY_AS_UNICODE:
+			android_event_key_as_unicode_free((ANDROID_EVENT_KEY_AS_UNICODE*)event);
 			break;
 
 		case EVENT_TYPE_CURSOR:

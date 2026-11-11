@@ -37,6 +37,16 @@ public class LibFreeRDP
 
 	private static final LongSparseArray<Boolean> mInstanceState = new LongSparseArray<>();
 
+	// FREERDP_CLIENT_KBD_MOD in freerdp/client.h
+	public static final int KBD_MOD_LSHIFT = 0x01;
+	public static final int KBD_MOD_RSHIFT = 0x02;
+	public static final int KBD_MOD_LMENU = 0x04;
+	public static final int KBD_MOD_RMENU = 0x08;
+	public static final int KBD_MOD_LCONTROL = 0x10;
+	public static final int KBD_MOD_RCONTROL = 0x20;
+	public static final int KBD_MOD_LWIN = 0x40;
+	public static final int KBD_MOD_RWIN = 0x80;
+
 	public static final long VERIFY_CERT_FLAG_NONE = 0x00;
 	public static final long VERIFY_CERT_FLAG_LEGACY = 0x02;
 	public static final long VERIFY_CERT_FLAG_REDIRECT = 0x10;
@@ -163,6 +173,8 @@ public class LibFreeRDP
 
 	private static native boolean freerdp_disconnect(long inst);
 
+	private static native void freerdp_set_foreground(long inst, boolean foreground);
+
 	private static native boolean freerdp_update_graphics(long inst, Bitmap bitmap, int x, int y,
 	                                                      int width, int height);
 
@@ -179,6 +191,10 @@ public class LibFreeRDP
 
 	private static native boolean freerdp_send_unicodekey_event(long inst, int keycode,
 	                                                            boolean down);
+
+	private static native boolean freerdp_send_key_as_unicode_event(long inst, int keycode,
+	                                                                String text, int modmask,
+	                                                                boolean down);
 
 	private static native boolean freerdp_is_unicode_input_supported(long inst);
 
@@ -251,6 +267,11 @@ public class LibFreeRDP
 	public static boolean cancelConnection(long inst)
 	{
 		return freerdp_disconnect(inst);
+	}
+
+	public static void setForeground(long inst, boolean foreground)
+	{
+		freerdp_set_foreground(inst, foreground);
 	}
 
 	private static String addFlag(String name, boolean enabled)
@@ -390,28 +411,26 @@ public class LibFreeRDP
 		final String network =
 		    (networkType == null || networkType.isEmpty()) ? "auto" : networkType;
 
+		args.add("/network:" + network);
+
 		if (flags.getRemoteFX())
 		{
 			args.add("/rfx");
-			args.add("/network:" + network);
 		}
 
 		if (flags.getGfx())
 		{
-			args.add("/gfx");
-			args.add("/network:" + network);
-		}
-
-		if (flags.getH264() && mHasH264)
-		{
-			args.add(flags.getGfxProgressive() ? "/gfx:AVC444,progressive" : "/gfx:AVC444");
-			args.add("/network:" + network);
-		}
-		else if (flags.getGfx() && flags.getGfxProgressive())
-		{
-			// progressive codec is a sub option of the gfx pipeline
-			args.add("/gfx:progressive");
-			args.add("/network:" + network);
+			if (flags.getH264() && mHasH264)
+			{
+				// keep the AVC420 and RFX fallbacks beside AVC444, the server may pick either
+				args.add(flags.getGfxProgressive() ? "/gfx:AVC444,AVC420,RFX,progressive"
+				                                   : "/gfx:AVC444,AVC420,RFX");
+			}
+			else
+			{
+				// progressive codec is a sub option of the gfx pipeline
+				args.add(flags.getGfxProgressive() ? "/gfx:progressive" : "/gfx");
+			}
 		}
 
 		if (flags.getVideoOptimized())
@@ -512,6 +531,11 @@ public class LibFreeRDP
 		if (advanced.getRedirectCamera() && mHasCameraRedirection)
 		{
 			args.add("/dvc:rdpecam");
+		}
+
+		if (ApplicationSettingsActivity.getAutoReconnect(context))
+		{
+			args.add("/auto-reconnect");
 		}
 
 		args.add("/kbd:unicode:on");
@@ -626,6 +650,18 @@ public class LibFreeRDP
 	public static boolean sendUnicodeKeyEvent(long inst, int keycode, boolean down)
 	{
 		return freerdp_send_unicodekey_event(inst, keycode, down);
+	}
+
+	public static boolean sendKeyAsUnicodeEvent(long inst, int keycode, int unicode, int modmask,
+	                                            boolean down)
+	{
+		// The character as UTF-16. 0, a lone surrogate or anything past U+10FFFF goes as an empty
+		// string, and the library then sends the key's scancode.
+		String text = "";
+		if (unicode > 0 && Character.isValidCodePoint(unicode) &&
+		    Character.getType(unicode) != Character.SURROGATE)
+			text = new String(Character.toChars(unicode));
+		return freerdp_send_key_as_unicode_event(inst, keycode, text, modmask, down);
 	}
 
 	public static boolean isUnicodeInputSupported(long inst)
@@ -830,6 +866,16 @@ public class LibFreeRDP
 			uiEventListener.OnPointerSetNull();
 	}
 
+	private static void OnReconnecting(long inst)
+	{
+		SessionState s = GlobalApp.getSession(inst);
+		if (s == null)
+			return;
+		UIEventListener uiEventListener = s.getUIEventListener();
+		if (uiEventListener != null)
+			uiEventListener.OnReconnecting();
+	}
+
 	private static void OnPointerSetDefault(long inst)
 	{
 		SessionState s = GlobalApp.getSession(inst);
@@ -922,6 +968,8 @@ public class LibFreeRDP
 	public interface UIEventListener
 	{
 		void OnSettingsChanged(int width, int height, int bpp);
+
+		void OnReconnecting();
 
 		boolean OnAuthenticate(StringBuilder username, StringBuilder domain,
 		                       StringBuilder password);

@@ -9,6 +9,12 @@
 #include <freerdp/freerdp.h>
 #include <freerdp/codec/color.h>
 
+#if defined(WITH_APPLE_VIDEOTOOLBOX)
+#include <CoreMedia/CoreMedia.h>
+#include <freerdp/codec/video.h>
+#include "../h264.h"
+#endif
+
 WINPR_ATTR_NODISCARD
 static const char* print_ns(UINT64 start, UINT64 end, char* buffer, size_t len)
 {
@@ -86,15 +92,80 @@ static void* allocRGB(uint32_t format, uint32_t width, uint32_t height, uint32_t
 	if (!rgb)
 		return nullptr;
 
-	for (size_t x = 0; x < height; x++)
+	const UINT32 color = FreeRDPGetColor(format, 0x12, 0xaa, 0x63, 0x80);
+	for (size_t y = 0; y < height; y++)
 	{
-		if (winpr_RAND(&rgb[x * stride], width * bpp) < 0)
+		uint8_t* line = &rgb[y * stride];
+		for (size_t x = 0; x < width; x++)
 		{
-			free(rgb);
-			return nullptr;
+			FreeRDPWriteColor(&line[bpp * x], format, color);
 		}
 	}
 	return rgb;
+}
+
+WINPR_ATTR_NODISCARD
+#define printIfFail(line, offset, what, a, b) \
+	printIfFail_(__func__, __LINE__, (line), (offset), (what), (a), (b))
+static BOOL printIfFail_(const char* fkt, size_t fline, size_t line, size_t offset,
+                         const char* what, BYTE a, BYTE b)
+{
+	const double maxDiff = 8.0;
+	const double diffR = fabs(1.0 * a - b);
+	if (diffR > maxDiff)
+	{
+		(void)fprintf(stderr,
+		              "[%s:%" PRIuz "]{%" PRIuz "x%" PRIuz "} %s diff %lf [0x%02" PRIx8
+		              " - 0x%02" PRIx8 "]\n",
+		              fkt, fline, offset, line, what, diffR, a, b);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL compareRGBColors(size_t line, size_t offset, uint32_t colora, uint32_t colorb,
+                             uint32_t format)
+{
+	BYTE cR = 0;
+	BYTE cG = 0;
+	BYTE cB = 0;
+	BYTE cA = 0;
+	BYTE dR = 0;
+	BYTE dG = 0;
+	BYTE dB = 0;
+	BYTE dA = 0;
+
+	FreeRDPSplitColor(colora, format, &cR, &cG, &cB, &cA, nullptr);
+	FreeRDPSplitColor(colorb, format, &dR, &dG, &dB, &dA, nullptr);
+
+	if (!printIfFail(line, offset, "red", cR, dR))
+		return FALSE;
+	if (!printIfFail(line, offset, "green", cG, dG))
+		return FALSE;
+	if (!printIfFail(line, offset, "blue", cB, dB))
+		return FALSE;
+	if (FreeRDPColorHasAlpha(format))
+	{
+		if (!printIfFail(line, offset, "alpha", cA, dA))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL compareRGBLine(size_t line, const uint8_t* src, const uint8_t* dst, uint32_t format,
+                           size_t width)
+{
+	const size_t bpp = FreeRDPGetBytesPerPixel(format);
+	for (size_t x = 0; x < width; x++)
+	{
+		const UINT32 srccolor = FreeRDPReadColor(&src[x * bpp], format);
+		const UINT32 dstcolor = FreeRDPReadColor(&dst[x * bpp], format);
+		if (!compareRGBColors(line, x, srccolor, dstcolor, format))
+			return FALSE;
+	}
+	return TRUE;
 }
 
 WINPR_ATTR_NODISCARD
@@ -104,18 +175,20 @@ static BOOL compareRGB(const uint8_t* src, const uint8_t* dst, uint32_t format, 
 	WINPR_ASSERT(src);
 	WINPR_ASSERT(dst);
 
-	const size_t bpp = FreeRDPGetBytesPerPixel(format);
+	const size_t bits = FreeRDPGetBitsPerPixel(format);
+	if (bits != 32)
+	{
+		printf("skipping color compare for format %s, only 32bpp colors are checked\n",
+		       FreeRDPGetColorFormatName(format));
+		return TRUE;
+	}
+
 	for (size_t y = 0; y < height; y++)
 	{
 		const uint8_t* csrc = &src[y * stride];
 		const uint8_t* cdst = &dst[y * stride];
-		const int rc = memcmp(csrc, cdst, width * bpp);
-		// TODO: Both, AVC420 encoding and decoding are lossy.
-		// TODO: Find a proper error margin to check for
-#if 0
-		if (rc != 0)
+		if (!compareRGBLine(y, csrc, cdst, format, width))
 			return FALSE;
-#endif
 	}
 	return TRUE;
 }
@@ -126,6 +199,7 @@ static BOOL testEncode(uint32_t format, uint32_t width, uint32_t height)
 	BOOL rc = FALSE;
 	void* src = nullptr;
 	void* out = nullptr;
+	void* copy = nullptr;
 	RDPGFX_H264_METABLOCK meta = WINPR_C_ARRAY_INIT;
 	H264_CONTEXT* h264 = h264_context_new(TRUE);
 	H264_CONTEXT* h264dec = h264_context_new(FALSE);
@@ -160,6 +234,11 @@ static BOOL testEncode(uint32_t format, uint32_t width, uint32_t height)
 		goto fail;
 	}
 
+	copy = calloc(height, stride);
+	if (!copy)
+		goto fail;
+	memcpy(copy, src, 1ull * height * stride);
+
 	const RECTANGLE_16 rect = { .left = 0, .top = 0, .right = width, .bottom = height };
 	uint32_t dstsize = 0;
 	uint8_t* dst = nullptr;
@@ -173,6 +252,11 @@ static BOOL testEncode(uint32_t format, uint32_t width, uint32_t height)
 	if ((dstsize == 0) || !dst)
 	{
 		(void)fprintf(stderr, "[%s] dstsize=%" PRIu32 ", dst=%p\n", __func__, dstsize, (void*)dst);
+		goto fail;
+	}
+	if (memcmp(copy, src, 1ull * height * stride) != 0)
+	{
+		(void)fprintf(stderr, "[%s] avc420_compress modified source data!\n", __func__);
 		goto fail;
 	}
 
@@ -192,6 +276,7 @@ fail:
 	h264_context_free(h264dec);
 	free_h264_metablock(&meta);
 	free(src);
+	free(copy);
 	free(out);
 	return rc;
 }
@@ -417,6 +502,142 @@ fail:
 	return rc;
 }
 
+#if defined(WITH_APPLE_VIDEOTOOLBOX)
+/* VideoToolbox writes SPS/PPS first, each with a four-byte Annex B start code. */
+WINPR_ATTR_NODISCARD
+static BOOL testH264Range(const BYTE* data, size_t size, BOOL fullRange)
+{
+	WINPR_ASSERT(data);
+	const BYTE startCode[] = { 0, 0, 0, 1 };
+	const BYTE* parameters[2] = WINPR_C_ARRAY_INIT;
+	size_t lengths[2] = WINPR_C_ARRAY_INIT;
+	size_t offset = 0;
+	for (size_t i = 0; i < ARRAYSIZE(parameters); i++)
+	{
+		if ((size - offset < 5) || (memcmp(data + offset, startCode, sizeof(startCode)) != 0) ||
+		    ((data[offset + 4] & 0x1F) != 7 + i))
+			return FALSE;
+		offset += sizeof(startCode);
+		parameters[i] = data + offset;
+		const size_t start = offset;
+		while ((size - offset >= sizeof(startCode)) &&
+		       (memcmp(data + offset, startCode, sizeof(startCode)) != 0))
+			offset++;
+		if (size - offset < sizeof(startCode))
+			return FALSE;
+		lengths[i] = offset - start;
+	}
+	CMVideoFormatDescriptionRef format = nullptr;
+	if (CMVideoFormatDescriptionCreateFromH264ParameterSets(
+	        kCFAllocatorDefault, ARRAYSIZE(parameters), parameters, lengths, 4, &format) != noErr)
+		return FALSE;
+	const BOOL actual = CMFormatDescriptionGetExtension(
+	                        format, kCMFormatDescriptionExtension_FullRangeVideo) == kCFBooleanTrue
+	                        ? TRUE
+	                        : FALSE;
+	CFRelease(format);
+	if (actual != fullRange)
+		(void)fprintf(stderr, "[%s] full range %d, expected %d\n", __func__, actual, fullRange);
+	return actual == fullRange ? TRUE : FALSE;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL testCameraEncode(UINT32 width, UINT32 height)
+{
+	BOOL rc = FALSE;
+	const BYTE samples[][3] = { { 16, 128, 128 }, { 235, 128, 128 }, { 96, 64, 192 } };
+	const size_t pixels = (size_t)width * height;
+	BYTE* nv12 = calloc(pixels * 3 / 2, 1);
+	wStream* output = Stream_New(nullptr, 1);
+	FREERDP_VIDEO_CONTEXT* video = freerdp_video_context_new(width, height);
+	H264_CONTEXT* decoder = h264_context_new(FALSE);
+	if (!nv12 || !output || !video || !decoder || !h264_context_reset(decoder, width, height) ||
+	    !freerdp_video_conversion_supported(FREERDP_VIDEO_FORMAT_NV12, FREERDP_VIDEO_FORMAT_H264))
+		goto fail;
+
+	for (size_t frame = 0; frame < ARRAYSIZE(samples); frame++)
+	{
+		/* Camera redirection reconfigures before every sample. */
+		if (!freerdp_video_context_reconfigure(video, width, height, 30, 0,
+		                                       H264_CAMERA_VIDEO_REAL_TIME))
+			goto fail;
+		memset(nv12, samples[frame][0], pixels);
+		for (size_t i = 0; i < pixels / 2; i += 2)
+		{
+			nv12[pixels + i] = samples[frame][1];
+			nv12[pixels + i + 1] = samples[frame][2];
+		}
+		Stream_ResetPosition(output);
+		Stream_Write_UINT8(output, 0x5a);
+		if (!freerdp_video_sample_convert(video, FREERDP_VIDEO_FORMAT_NV12, nv12, pixels * 3 / 2,
+		                                  FREERDP_VIDEO_FORMAT_H264, output) ||
+		    (Stream_GetPosition(output) <= 1) || (Stream_Buffer(output)[0] != 0x5a))
+			goto fail;
+		const BYTE* encoded = Stream_Buffer(output) + 1;
+		const size_t size = Stream_GetPosition(output) - 1;
+		if ((size > UINT32_MAX) || ((frame == 0) && !testH264Range(encoded, size, FALSE)) ||
+		    (decoder->subsystem->Decompress(decoder, encoded, (UINT32)size) <= 0))
+			goto fail;
+		/* Inspect decoded planes: the desktop RGB converter assumes full-range YUV. */
+		for (size_t plane = 0; plane < 3; plane++)
+		{
+			const UINT32 divisor = plane == 0 ? 1 : 2;
+			const size_t center =
+			    (size_t)(height / (2 * divisor)) * decoder->iStride[plane] + width / (2 * divisor);
+			if (!decoder->pYUVData[plane] ||
+			    (abs(decoder->pYUVData[plane][center] - samples[frame][plane]) > 4))
+				goto fail;
+		}
+	}
+	rc = TRUE;
+fail:
+	if (!rc)
+		(void)fprintf(stderr, "[%s] NV12 camera encoding failed at %" PRIu32 "x%" PRIu32 "\n",
+		              __func__, width, height);
+	h264_context_free(decoder);
+	freerdp_video_context_free(video);
+	Stream_Free(output, TRUE);
+	free(nv12);
+	return rc;
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL testEncodeRange(void)
+{
+	BOOL rc = FALSE;
+	H264_CONTEXT* encoder = h264_context_new(TRUE);
+	if (!encoder || !h264_context_reset(encoder, 64, 48))
+		goto fail;
+	BYTE* planes[3] = WINPR_C_ARRAY_INIT;
+	UINT32 strides[3] = WINPR_C_ARRAY_INIT;
+	if (h264_get_yuv_buffer(encoder, 64, 64, 48, planes, strides) < 0)
+		goto fail;
+	for (size_t plane = 0; plane < 3; plane++)
+		memset(planes[plane], 128, (size_t)strides[plane] * (plane == 0 ? 48 : 24));
+	const H264_USAGETYPE usage[] = { H264_SCREEN_CONTENT_REAL_TIME, H264_CAMERA_VIDEO_REAL_TIME,
+		                             H264_SCREEN_CONTENT_NON_REAL_TIME,
+		                             H264_CAMERA_VIDEO_NON_REAL_TIME,
+		                             H264_SCREEN_CONTENT_REAL_TIME };
+	for (size_t i = 0; i < ARRAYSIZE(usage); i++)
+	{
+		BYTE* encoded = nullptr;
+		UINT32 size = 0;
+		const BOOL fullRange = i % 2 == 0 ? TRUE : FALSE;
+		if (!h264_context_set_option(encoder, H264_CONTEXT_OPTION_USAGETYPE, usage[i]) ||
+		    (h264_context_get_option(encoder, H264_CONTEXT_OPTION_USAGETYPE) != usage[i]) ||
+		    (h264_compress(encoder, &encoded, &size) < 0) || !encoded ||
+		    !testH264Range(encoded, size, fullRange))
+			goto fail;
+	}
+	rc = TRUE;
+fail:
+	if (!rc)
+		(void)fprintf(stderr, "[%s] encoder range change failed\n", __func__);
+	h264_context_free(encoder);
+	return rc;
+}
+#endif
+
 WINPR_ATTR_NODISCARD
 int TestFreeRDPCodecH264(int argc, char* argv[])
 {
@@ -448,10 +669,22 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 		}
 	}
 
-	/* The shared flag includes all H.264 backends, including decoder-only VideoToolbox. */
+	/* The shared flag includes all H.264 backends. */
 #if !defined(WITH_GFX_H264)
 	(void)fprintf(stderr, "[%s] skipping, no H264 encoder/decoder support compiled in\n", __func__);
 	return 0;
+#endif
+
+#if defined(WITH_H264_WEBCODECS)
+	/* WebCodecs is probed at runtime; node (ctest) has no VideoDecoder. */
+	H264_CONTEXT* probe = h264_context_new(FALSE);
+	if (!probe)
+	{
+		(void)fprintf(stderr, "[%s] skipping, the runtime cannot decode H.264 with WebCodecs\n",
+		              __func__);
+		return 0;
+	}
+	h264_context_free(probe);
 #endif
 
 	/* Decoder tests also run when no encoder backend is configured. */
@@ -459,7 +692,7 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 		return -1;
 	if (!testDecode(FALSE))
 		return -1;
-#ifdef WITH_APPLE_VIDEOTOOLBOX
+#if defined(WITH_APPLE_VIDEOTOOLBOX) || defined(WITH_H264_WEBCODECS)
 	if (!testDecode(TRUE))
 		return -1;
 #endif
@@ -467,13 +700,38 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 	if (!testDecodeAvc444(RDPGFX_CODECID_AVC444) || !testDecodeAvc444(RDPGFX_CODECID_AVC444v2))
 		return -1;
 
-#if !defined(WITH_MEDIA_FOUNDATION) && \
-    (defined(WITH_OPENH264) || defined(WITH_VIDEO_FFMPEG) || defined(WITH_MEDIACODEC))
+#if defined(WITH_MEDIA_FOUNDATION) || defined(WITH_OPENH264) || defined(WITH_VIDEO_FFMPEG) || \
+    defined(WITH_MEDIACODEC) || defined(WITH_APPLE_VIDEOTOOLBOX)
+#if defined(WITH_MEDIA_FOUNDATION)
+	/* Windows ships the Media Foundation H.264 encoder, but not every edition: N editions
+	 * and Windows Server without the Media Foundation feature have none. */
+	H264_CONTEXT* encoder = h264_context_new(TRUE);
+	if (!encoder)
+	{
+		(void)fprintf(stderr, "[%s] H.264 compression tests skipped: no encoder on this system\n",
+		              __func__);
+		return 0;
+	}
+	h264_context_free(encoder);
+#endif
+
 	/* Decoder-only builds cannot run the compression tests. */
 	if (!testContextOptions(TRUE, width, height))
 		return -1;
 	if (!testEncodeOffsetRegion())
 		return -1;
+
+#if defined(WITH_APPLE_VIDEOTOOLBOX)
+	H264_CONTEXT* vtEncoder = h264_context_new(TRUE);
+	const BOOL useVideoToolbox =
+	    vtEncoder && (strcmp(vtEncoder->subsystem->name, "VideoToolbox") == 0) ? TRUE : FALSE;
+	h264_context_free(vtEncoder);
+	if (useVideoToolbox)
+	{
+		if (!testCameraEncode(64, 48) || !testCameraEncode(128, 96) || !testEncodeRange())
+			return -1;
+	}
+#endif
 
 	for (size_t x = 0; x < ARRAYSIZE(formats); x++)
 	{
@@ -484,9 +742,6 @@ int TestFreeRDPCodecH264(int argc, char* argv[])
 				return -1;
 		}
 	}
-#elif defined(WITH_MEDIA_FOUNDATION)
-	(void)fprintf(stderr,
-	              "TODO: WITH_MEDIA_FOUNDATION: compression tests skipped, not implemented\n");
 #else
 	(void)fprintf(stderr, "H.264 compression tests skipped: no encoder configured\n");
 #endif

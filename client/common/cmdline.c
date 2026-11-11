@@ -1342,15 +1342,43 @@ static int freerdp_client_command_line_post_filter_int(void* context, COMMAND_LI
 		if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, enable))
 			return fail_at(arg, COMMAND_LINE_ERROR);
 
+		BOOL udp = FALSE;
 		UINT32 flags = 0;
 		if (freerdp_settings_get_bool(settings, FreeRDP_SupportMultitransport))
-		{
-			flags = TRANSPORT_TYPE_UDP_FECR;
-#if defined(WITH_RDPEUDP)
-			flags |= SOFTSYNC_TCP_TO_UDP;
-#endif
-		}
+			flags =
+			    (TRANSPORT_TYPE_UDP_FECR | TRANSPORT_TYPE_UDP_FECL | TRANSPORT_TYPE_UDP_PREFERRED);
 
+#if defined(WITH_RDPEUDP)
+		/* /multitransport advertises multitransport and declines the server's UDP,
+		 * /multitransport:udp also takes it, and :udp-preferred tunnels the static channels too.
+		 * Other values are refused, as for the plain bool switch built without UDP. */
+		BOOL preferred = FALSE;
+		if ((arg->Value != BoolValueTrue) && (arg->Value != BoolValueFalse))
+		{
+			if (option_equals("tcp-only", arg->Value))
+				udp = FALSE;
+			else if (option_equals("udp", arg->Value))
+				udp = TRUE;
+			else if (option_equals("udp-preferred", arg->Value))
+				udp = preferred = TRUE;
+			else
+				return fail_at(arg, COMMAND_LINE_ERROR_UNEXPECTED_VALUE);
+		}
+		else if (arg->Value == BoolValueTrue)
+			udp = TRUE;
+
+		if (udp)
+		{
+			/* only what the client implements: the reliable transport and Soft-Sync (drdynvc),
+			 * UDP_PREFERRED, tunnelling the static channels ([MS-RDPEDYC] 3.1.5.4), only when
+			 * asked for */
+			flags = TRANSPORT_TYPE_UDP_FECR | SOFTSYNC_TCP_TO_UDP;
+			if (preferred)
+				flags |= TRANSPORT_TYPE_UDP_PREFERRED;
+		}
+#endif
+		if (!freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransportUdp, udp))
+			return fail_at(arg, COMMAND_LINE_ERROR);
 		if (!freerdp_settings_set_uint32(settings, FreeRDP_MultitransportFlags, flags))
 			return fail_at(arg, COMMAND_LINE_ERROR);
 	}
@@ -2617,13 +2645,47 @@ int parse_gfx_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 					}
 					else
-						enabled = bval == PARSE_ON;
+						enabled = bval != PARSE_OFF;
 
 					if (enabled || (bval != PARSE_FAIL))
 					{
 						if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV1, enabled))
 							rc = COMMAND_LINE_ERROR;
 						else if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV1Profile,
+						                                      profile))
+							rc = COMMAND_LINE_ERROR;
+					}
+				}
+#endif
+#if defined(WITH_GFX_AV2)
+				else if (option_starts_with("AV2", val))
+				{
+					uint32_t profile = 1;
+					BOOL enabled = FALSE;
+					const PARSE_ON_OFF_RESULT bval = parse_on_off_option(val);
+					if (bval == PARSE_FAIL)
+					{
+						if (_stricmp("av2:i420", val) == 0)
+						{
+							enabled = TRUE;
+							profile = 0;
+						}
+						else if (_stricmp("av2:i444", val) == 0)
+						{
+							enabled = TRUE;
+							profile = 1;
+						}
+						else
+							rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+					}
+					else
+						enabled = bval != PARSE_OFF; /* a bare AV2 turns it on */
+
+					if (enabled || (bval != PARSE_FAIL))
+					{
+						if (!freerdp_settings_set_bool(settings, FreeRDP_GfxCodecAV2, enabled))
+							rc = COMMAND_LINE_ERROR;
+						else if (!freerdp_settings_set_uint32(settings, FreeRDP_GfxCodecAV2Profile,
 						                                      profile))
 							rc = COMMAND_LINE_ERROR;
 					}
@@ -3769,7 +3831,7 @@ static int parse_floatbar_options(rdpSettings* settings, const COMMAND_LINE_ARGU
 	WINPR_ASSERT(settings);
 	WINPR_ASSERT(arg);
 
-	/* Defaults are enabled, visible, sticky, fullscreen */
+	/* Defaults are enabled, visible, sticky, fullscreen, centered */
 	UINT32 Floatbar = 0x0017;
 
 	if (arg->Value)
@@ -3832,6 +3894,21 @@ static int parse_floatbar_options(rdpSettings* settings, const COMMAND_LINE_ARGU
 					Floatbar |= 0x10u;
 				else if (option_equals("window", val))
 					Floatbar |= 0x20u;
+				else
+					return COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+			}
+			/* position:[left|center|right] */
+			else if (option_starts_with("position:", cur))
+			{
+				const char* val = cur + 9;
+				Floatbar &= ~0xC0u;
+
+				if (option_equals("left", val))
+					Floatbar |= 0x40u;
+				else if (option_equals("right", val))
+					Floatbar |= 0x80u;
+				else if (option_equals("center", val))
+					Floatbar &= ~0xC0u;
 				else
 					return COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
 			}
@@ -6286,6 +6363,8 @@ int freerdp_client_settings_parse_command_line_arguments_with_flags(
 		{
 			ULONGLONG result = 0;
 			const char* val = strchr(file, ':') + 1;
+			if (!val)
+				return -1;
 			if (!value_to_uint(val, &result, 0, INT_MAX))
 				return -1;
 			fp = fdopen((int)result, "r");
@@ -6294,11 +6373,15 @@ int freerdp_client_settings_parse_command_line_arguments_with_flags(
 		else if (strncmp(file, "env:", 4) == 0)
 		{
 			const char* name = strchr(file, ':') + 1;
+			if (!name)
+				return -1;
 			success = args_from_env(name, &aargc, &aargv, oargv[1], oargv[0]);
 		}
 		else if (strncmp(file, "file:", 5) == 0)
 		{
 			file = strchr(file, ':') + 1;
+			if (!file)
+				return -1;
 			fp = winpr_fopen(file, "r");
 			success = args_from_fp(fp, &aargc, &aargv, file, oargv[0]);
 		}

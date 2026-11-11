@@ -174,9 +174,11 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "Fullscreen mode (<Ctrl>+<Alt>+<Enter> toggles fullscreen)" },
 	{ "fipsmode", COMMAND_LINE_VALUE_BOOL, nullptr, nullptr, nullptr, -1, nullptr, "FIPS mode" },
 	{ "floatbar", COMMAND_LINE_VALUE_OPTIONAL,
-	  "sticky:[on|off],default:[visible|hidden],show:[always|fullscreen|window]", nullptr, nullptr,
-	  -1, nullptr,
-	  "floatbar is disabled by default (when enabled defaults to sticky in fullscreen mode)" },
+	  "sticky:[on|off],default:[visible|hidden],show:[always|fullscreen|window],position:[left|"
+	  "center|right]",
+	  nullptr, nullptr, -1, nullptr,
+	  "floatbar is disabled by default (when enabled defaults to sticky, centered, in fullscreen "
+	  "mode)" },
 	{ "fonts", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 	  "smooth fonts (ClearType)" },
 	{ "force-console-callbacks", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1,
@@ -215,6 +217,9 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  "[[progressive[:on|off]|RFX[:on|off]|AVC420[:on|off]AVC444[:on|off]],mask:<value>,small-"
 	  "cache[:on|off],thin-client[:on|off],progressive[:on|"
 	  "off],frame-ack[:on|off]"
+#if defined(WITH_GFX_AV2)
+	  ",AV2[:on|off|i444|i420]"
+#endif
 #if defined(WITH_GFX_AV1)
 	  ",AV1[:on|off|i444|i420]]"
 #endif
@@ -360,8 +365,16 @@ static const COMMAND_LINE_ARGUMENT_A global_cmd_args[] = {
 	  BoolValueFalse, nullptr, -1, nullptr, "Use multiple monitors" },
 	{ "multitouch", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueFalse, nullptr, -1, nullptr,
 	  "Redirect multitouch input" },
+#if defined(WITH_RDPEUDP)
+	{ "multitransport", COMMAND_LINE_VALUE_BOOL | COMMAND_LINE_VALUE_OPTIONAL,
+	  "[tcp-only|udp|udp-preferred]", BoolValueTrue, nullptr, -1, nullptr,
+	  "Support multitransport protocol. With tcp-only just enable the capability but deny an "
+	  "actual switch UDP transport. udp (the default) enables the switch to UDP transport, "
+	  "udp-preferred also tunnels the static channels over it" },
+#else
 	{ "multitransport", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 	  "Support multitransport protocol" },
+#endif
 	{ "nego", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 	  "protocol security negotiation" },
 	{ "network", COMMAND_LINE_VALUE_REQUIRED,

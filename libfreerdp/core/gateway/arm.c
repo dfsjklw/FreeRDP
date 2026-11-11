@@ -73,15 +73,16 @@ typedef struct rdp_arm rdpArm;
 #define TAG FREERDP_TAG("core.gateway.arm")
 
 #ifdef WITH_AAD
+/* Upper limit for the interfaces and addresses accepted in azureInstanceNetworkMetadata.
+ * The arrays are accessed by index, which (depending on the JSON backend) is O(n) per element. */
+#define ARM_MAX_TARGET_ADDRESSES 1024
+
 WINPR_ATTR_NODISCARD
 static BOOL arm_tls_connect(rdpArm* arm, rdpTls* tls, UINT32 timeout)
 {
 	WINPR_ASSERT(arm);
 	WINPR_ASSERT(tls);
-	int sockfd = 0;
-	long status = 0;
-	BIO* socketBio = nullptr;
-	BIO* bufferedBio = nullptr;
+
 	rdpSettings* settings = arm->context->settings;
 	if (!settings)
 		return FALSE;
@@ -90,73 +91,15 @@ static BOOL arm_tls_connect(rdpArm* arm, rdpTls* tls, UINT32 timeout)
 	if (!peerHostname)
 		return FALSE;
 
-	UINT16 peerPort = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_GatewayPort);
-	const char* proxyUsername = nullptr;
-	const char* proxyPassword = nullptr;
-	BOOL isProxyConnection =
-	    proxy_prepare(settings, &peerHostname, &peerPort, &proxyUsername, &proxyPassword);
-
-	sockfd = freerdp_tcp_connect(arm->context, peerHostname, peerPort, timeout);
-
-	WLog_Print(arm->log, WLOG_DEBUG, "connecting to %s %d", peerHostname, peerPort);
-	if (sockfd < 0)
+	const UINT32 peerPort = freerdp_settings_get_uint32(settings, FreeRDP_GatewayPort);
+	if (peerPort > UINT16_MAX)
 		return FALSE;
 
-	socketBio = BIO_new(BIO_s_simple_socket());
-
-	if (!socketBio)
-	{
-		closesocket((SOCKET)sockfd);
-		return FALSE;
-	}
-
-	BIO_set_fd(socketBio, sockfd, BIO_CLOSE);
-	bufferedBio = BIO_new(BIO_s_buffered_socket());
-
-	if (!bufferedBio)
-	{
-		BIO_free_all(socketBio);
-		return FALSE;
-	}
-
-	bufferedBio = BIO_push(bufferedBio, socketBio);
-	if (!bufferedBio)
-		return FALSE;
-
-	status = BIO_set_nonblock(bufferedBio, TRUE);
-
-	if (isProxyConnection)
-	{
-		if (!proxy_connect(arm->context, bufferedBio, proxyUsername, proxyPassword,
-		                   freerdp_settings_get_string(settings, FreeRDP_GatewayHostname),
-		                   (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_GatewayPort)))
-		{
-			BIO_free_all(bufferedBio);
-			return FALSE;
-		}
-	}
-
-	if (!status)
-	{
-		BIO_free_all(bufferedBio);
-		return FALSE;
-	}
-
-	tls->hostname = freerdp_settings_get_string(settings, FreeRDP_GatewayHostname);
-	tls->port = MIN(UINT16_MAX, WINPR_ASSERTING_INT_CAST(int32_t, settings->GatewayPort));
+	tls->hostname = peerHostname;
+	tls->port = (UINT16)MIN(UINT16_MAX, peerPort);
 	tls->isGatewayTransport = TRUE;
-	status = freerdp_tls_connect(tls, bufferedBio);
-	if (status < 1)
-	{
-		rdpContext* context = arm->context;
-		if (status < 0)
-			freerdp_set_last_error_if_not(context, FREERDP_ERROR_TLS_CONNECT_FAILED);
-		else
-			freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_CANCELLED);
-
-		return FALSE;
-	}
-	return (status >= 1);
+	return utils_tls_connect(arm->context, arm->tls, arm->log, peerHostname, tls->port, FALSE,
+	                         timeout);
 }
 
 WINPR_ATTR_NODISCARD
@@ -179,7 +122,8 @@ static BOOL arm_fetch_wellknown(rdpArm* arm)
 		tenantid =
 		    freerdp_settings_get_string(arm->context->settings, FreeRDP_GatewayAvdAadtenantid);
 
-	rdp->wellknown = freerdp_utils_aad_get_wellknown(arm->log, base, tenantid);
+	rdp->wellknown =
+	    freerdp_utils_aad_get_wellknown_context(arm->context, arm->log, base, tenantid);
 	return (rdp->wellknown != nullptr);
 }
 
@@ -832,6 +776,13 @@ static BOOL arm_treat_azureInstanceNetworkMetadata(wLog* log, const char* metada
 			goto out;
 		}
 
+		if (interfaceSz > ARM_MAX_TARGET_ADDRESSES)
+		{
+			WLog_Print(log, WLOG_ERROR, "too many interfaces in azure instance metadata: %" PRIuz,
+			           interfaceSz);
+			goto out;
+		}
+
 		{
 			size_t count = 0;
 			for (size_t i = 0; i < interfaceSz; i++)
@@ -847,6 +798,13 @@ static BOOL arm_treat_azureInstanceNetworkMetadata(wLog* log, const char* metada
 				WINPR_JSON* ipv4 = WINPR_JSON_GetObjectItemCaseSensitive(interN, "ipv4");
 				if (ipv4)
 					count += arm_parse_ipvx_count(ipv4);
+			}
+
+			if (count > ARM_MAX_TARGET_ADDRESSES)
+			{
+				WLog_Print(log, WLOG_ERROR,
+				           "too many addresses in azure instance metadata: %" PRIuz, count);
+				goto out;
 			}
 
 			if (!freerdp_target_net_adresses_reset(settings, count))

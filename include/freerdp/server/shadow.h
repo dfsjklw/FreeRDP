@@ -36,6 +36,9 @@
 #if defined(CHANNEL_AUDIN_SERVER)
 #include <freerdp/server/audin.h>
 #endif
+#if defined(CHANNEL_CLIPRDR_SERVER)
+#include <freerdp/server/cliprdr.h>
+#endif
 #include <freerdp/server/rdpgfx.h>
 
 #include <freerdp/codec/color.h>
@@ -135,12 +138,26 @@ extern "C"
 		audin_server_context* audin;
 #endif
 		RdpgfxServerContext* rdpgfx;
+#if defined(CHANNEL_CLIPRDR_SERVER)
+		CliprdrServerContext* cliprdr; /** @since version 3.33.1 */
+#endif
 
 		BOOL resizeRequested;
 		UINT32 resizeWidth;
 		UINT32 resizeHeight;
 		BOOL areGfxCapsReady; /** @since version 3.3.0 */
 		RDPGFX_CAPSET confirmedCaps; /** @since version 3.25.0 */
+		/** sound samples and volume: a thread of their own sends them, so that a frame being
+		 *  encoded does not hold the sound back
+		 *  @since version 3.34.0 */
+		wMessageQueue* SoundQueue;
+		HANDLE soundThread;       /** @since version 3.34.0 */
+		CRITICAL_SECTION vcmLock; /** one drain of the channel queue at a time
+		                           *  @since version 3.34.0 */
+		/** the keys this client pressed and has not released, one bit per scan code with its
+		 *  KBD_FLAGS_EXTENDED (0x100) and KBD_FLAGS_EXTENDED1 (0x200) flags
+		 *  @since version 3.34.0 */
+		BYTE keysDown[128];
 	};
 
 	struct rdp_shadow_server
@@ -188,6 +205,15 @@ extern "C"
 	    UINT32 reservedAV1[2];
 #endif
 		BOOL h264HwAccel; /** @since version 3.32.0 */
+		/** how many clients hold each key of rdpShadowClient::keysDown, guarded by lock
+		 *  @since version 3.34.0 */
+		UINT16 keysHeld[0x400];
+#if defined(WITH_GFX_AV2)
+		FREERDP_AV2_RATECONTROL AV2RateControlMode; /** @since version 3.34.0 */
+		UINT32 AV2BitRate;                          /** @since version 3.34.0 */
+#else
+	    UINT32 reservedAV2[2];
+#endif
 	};
 
 	struct rdp_shadow_surface
@@ -270,7 +296,7 @@ extern "C"
 
 	struct S_SHADOW_MSG_OUT
 	{
-		int refCount;
+		LONG refCount; /* InterlockedIncrement() and InterlockedDecrement() take a LONG* */
 		MSG_OUT_FREE_FN Free;
 	};
 
@@ -317,6 +343,22 @@ extern "C"
 
 	FREERDP_API void shadow_subsystem_set_entry_builtin(const char* name);
 	FREERDP_API void shadow_subsystem_set_entry(pfnShadowSubsystemEntry pEntry);
+
+	/** @brief Add a subsystem to the ones the server may use.
+	 *
+	 *  When more than one is added (and none is set with \b shadow_subsystem_set_entry), the
+	 *  server uses the first that finds a monitor, in the order they were added. The command
+	 *  line option \b /subsystem changes that order.
+	 *
+	 *  @param name The name \b /subsystem knows it by
+	 *  @param pEntry The subsystem's entry function
+	 *
+	 *  @return \b TRUE for success, \b FALSE for an invalid argument or too many subsystems
+	 *
+	 *  @since version 3.34.0
+	 */
+	WINPR_ATTR_NODISCARD
+	FREERDP_API BOOL shadow_subsystem_add_entry(const char* name, pfnShadowSubsystemEntry pEntry);
 
 #if !defined(WITHOUT_FREERDP_3x_DEPRECATED)
 	WINPR_DEPRECATED_VAR(

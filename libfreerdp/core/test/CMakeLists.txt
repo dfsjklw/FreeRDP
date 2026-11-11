@@ -10,7 +10,17 @@ set(DRIVER ${MODULE_NAME}.c)
 set(TESTS TestVersion.c TestSettings.c TestUtils.c)
 
 if(BUILD_TESTING_INTERNAL)
-  list(APPEND TESTS TestStreamDump.c TestRdstls.c TestServerChannels.c)
+  list(
+    APPEND
+    TESTS
+    TestStreamDump.c
+    TestRdstls.c
+    TestServerChannels.c
+    TestDisconnect.c
+    TestMcs.c
+    TestUpdateBitmap.c
+    TestRdpPacketLengths.c
+  )
   if(WITH_RDPEUDP)
     list(APPEND TESTS TestRdpUdp.c)
   endif()

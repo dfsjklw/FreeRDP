@@ -23,6 +23,11 @@
         android:key="@string/preference_key_ui_auto_scroll_touchpointer"
         android:title="@string/settings_ui_auto_scroll_touchpointer" />
     <CheckBoxPreference
+        android:defaultValue="true"
+        android:key="@string/preference_key_ui_scale_to_fit"
+        android:summary="@string/settings_ui_scale_to_fit_summary"
+        android:title="@string/settings_ui_scale_to_fit" />
+    <CheckBoxPreference
         android:key="@string/preference_key_ui_native_touch"
         android:summary="@string/settings_ui_native_touch_summary"
         android:title="@string/settings_ui_native_touch" />

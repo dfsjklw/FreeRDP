@@ -65,6 +65,16 @@ below. They live in the Android client unless stated otherwise.
   once the session became active (Windows 11 ignores the connect time request). The
   measured values are handed to the Android client over JNI.
 
+### Screen scaling
+
+* A bookmark with a fixed (custom) resolution no longer leaves most of the screen black. The
+  session picture is scaled proportionally to fit the available area and centred, so a
+  1024x768 desktop fills a 2560x1600 tablet instead of sitting in the top left corner. Pinch
+  to zoom works on top of that base scale, and the touch / pointer coordinate mapping follows
+  it (`SessionView.getDisplayedScale()`, `getDisplayOffsetX/Y()`). It can be switched off in
+  the application settings (User Interface, "Scale picture to fit the screen"), which restores
+  the 1:1 pixels and scrollable behaviour; rail (RemoteApp) mode keeps its own sizing.
+
 ### Fixes
 
 * Multi touch drag no longer kills the session. The Android event queue is shared

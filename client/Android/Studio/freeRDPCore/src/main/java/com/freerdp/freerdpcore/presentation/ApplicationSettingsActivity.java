@@ -331,6 +331,14 @@ public class ApplicationSettingsActivity
 		    context.getString(R.string.preference_key_ui_network_stats), true);
 	}
 
+	// True when a remote desktop whose resolution differs from the screen is scaled to fit it.
+	public static boolean getScaleToFit(Context context)
+	{
+		SharedPreferences preferences = get(context);
+		return preferences.getBoolean(context.getString(R.string.preference_key_ui_scale_to_fit),
+		                              true);
+	}
+
 	public static String getClientName(Context context)
 	{
 		SharedPreferences preferences = get(context);

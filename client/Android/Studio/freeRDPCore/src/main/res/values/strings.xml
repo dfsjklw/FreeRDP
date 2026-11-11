@@ -251,6 +251,8 @@
     <string name="settings_ui_native_touch_summary">Send real multi-touch contacts (MS-RDPEI) to the remote desktop instead of emulating mouse gestures. Only takes effect if the remote supports touch input; gestures are unavailable in this mode.</string>
     <string name="settings_ui_network_stats">Network performance overlay</string>
     <string name="settings_ui_network_stats_summary">Show round trip time, throughput and the frame rate of the remote session in a corner of the screen.</string>
+    <string name="settings_ui_scale_to_fit">Scale picture to fit the screen</string>
+    <string name="settings_ui_scale_to_fit_summary">Enlarge or shrink a remote desktop whose resolution differs from the screen so that it fills the screen. Pinch to zoom on top of that.</string>
     <string name="settings_ui_ask_on_exit">Show Dialog on Exit</string>
     <string name="settings_ui_use_back_as_altf4">Use \"back\" button as Alt+F4</string>
     <string name="settings_cat_power">Power Saving</string>
@@ -318,6 +320,7 @@
     <string name="preference_key_ui_auto_scroll_touchpointer" translatable="false">ui.auto_scroll_touchpointer</string>
     <string name="preference_key_ui_native_touch" translatable="false">ui.native_touch</string>
     <string name="preference_key_ui_network_stats" translatable="false">ui.network_stats</string>
+    <string name="preference_key_ui_scale_to_fit" translatable="false">ui.scale_to_fit</string>
     <string name="preference_key_ui_invert_scrolling" translatable="false">ui.invert_scrolling</string>
     <string name="preference_key_ui_swap_mouse_buttons" translatable="false">ui.swap_mouse_buttons</string>
     <string name="preference_key_ui_use_back_as_altf4" translatable="false">ui.use_back_as_altf4</string>

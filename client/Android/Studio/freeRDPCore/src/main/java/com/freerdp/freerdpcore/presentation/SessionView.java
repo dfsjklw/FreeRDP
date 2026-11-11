@@ -60,6 +60,12 @@ public class SessionView extends View
 	private boolean railMode = false;
 	// helpers for scaling gesture handling
 	private float scaleFactor = 1.0f;
+	// Scale that makes the remote desktop fit the viewport of the session view. It is 1.0
+	// while "scale to fit" is disabled (or in rail mode), the user zoom is applied on top.
+	private float fitScaleFactor = 1.0f;
+	private int viewportWidth = 0;
+	private int viewportHeight = 0;
+	private boolean scaleToFit = true;
 	private Matrix scaleMatrix;
 	private Matrix invScaleMatrix;
 	private RectF invalidRegionF;
@@ -174,6 +180,7 @@ public class SessionView extends View
 	public void addInvalidRegion(Rect invalidRegion)
 	{
 		// correctly transform invalid region depending on current scaling
+		updateScaleMatrices();
 		invalidRegionF.set(invalidRegion);
 		scaleMatrix.mapRect(invalidRegionF);
 		invalidRegionF.roundOut(invalidRegion);
@@ -197,8 +204,10 @@ public class SessionView extends View
 		setMinimumWidth(width);
 		setMinimumHeight(height);
 
-		requestLayout();
 		currentSession = session;
+		// the remote desktop may have been resized: recompute the fit scale before laying out
+		updateFitScale();
+		requestLayout();
 	}
 
 	public float getZoom()
@@ -211,6 +220,7 @@ public class SessionView extends View
 		if (railMode == rail)
 			return;
 		railMode = rail;
+		updateFitScale();
 		invalidate();
 	}
 
@@ -227,14 +237,13 @@ public class SessionView extends View
 	public void setZoom(float factor)
 	{
 		scaleFactor = factor;
-		scaleMatrix.setScale(scaleFactor, scaleFactor);
-		invScaleMatrix.setScale(1.0f / scaleFactor, 1.0f / scaleFactor);
+		updateScaleMatrices();
 
 		if (cursorPixels != null)
 			applyScaledCursor();
 
 		if (zoomChangedListener != null)
-			zoomChangedListener.onZoomChanged(scaleFactor);
+			zoomChangedListener.onZoomChanged(effectiveScale());
 
 		requestLayout();
 	}
@@ -292,11 +301,146 @@ public class SessionView extends View
 		return touchPointerPaddingHeight;
 	}
 
+	// Available area of the session window. Used to scale a remote desktop that does not match
+	// the screen resolution so that the picture fills the screen (see updateFitScale()).
+	public void setViewport(int width, int height)
+	{
+		if ((width <= 0) || (height <= 0))
+			return;
+		if ((viewportWidth == width) && (viewportHeight == height))
+			return;
+		viewportWidth = width;
+		viewportHeight = height;
+		updateFitScale();
+	}
+
+	// Turns scaling to fit the screen on or off (application setting, default on).
+	public void setScaleToFit(boolean enabled)
+	{
+		if (scaleToFit == enabled)
+		{
+			updateScaleMatrices();
+			return;
+		}
+		scaleToFit = enabled;
+		updateFitScale();
+	}
+
+	public boolean isScaleToFit()
+	{
+		return scaleToFit;
+	}
+
+	// Scale the session picture is currently drawn with (fit scale plus user zoom).
+	public float getDisplayedScale()
+	{
+		return effectiveScale();
+	}
+
+	// Offset the scaled picture is drawn at inside this view; it centres the picture.
+	public float getDisplayOffsetX()
+	{
+		return contentOffsetX();
+	}
+
+	public float getDisplayOffsetY()
+	{
+		return contentOffsetY();
+	}
+
+	// Scale the session picture is currently drawn with: the fit scale plus the user zoom.
+	private float effectiveScale()
+	{
+		if (railMode)
+			return scaleFactor;
+		return scaleFactor * fitScaleFactor;
+	}
+
+	// Space left once the (scaled) picture is placed in the view; it centres the picture.
+	private float contentOffsetX()
+	{
+		final float drawn = width * effectiveScale();
+		final float available = getWidth() - touchPointerPaddingWidth;
+		if (drawn >= available)
+			return 0.0f;
+		return touchPointerPaddingWidth + (available - drawn) / 2.0f;
+	}
+
+	private float contentOffsetY()
+	{
+		final float drawn = height * effectiveScale();
+		final float available = getHeight() - touchPointerPaddingHeight;
+		if (drawn >= available)
+			return 0.0f;
+		return touchPointerPaddingHeight + (available - drawn) / 2.0f;
+	}
+
+	// view point = session point * scale + offset; touches have to undo that transformation.
+	private void updateScaleMatrices()
+	{
+		if ((scaleMatrix == null) || (invScaleMatrix == null))
+			return;
+
+		final float scale = effectiveScale();
+		if (scale <= 0.0f)
+			return;
+
+		final float offsetX = contentOffsetX();
+		final float offsetY = contentOffsetY();
+
+		scaleMatrix.setScale(scale, scale);
+		scaleMatrix.postTranslate(offsetX, offsetY);
+		invScaleMatrix.setScale(1.0f / scale, 1.0f / scale);
+		invScaleMatrix.postTranslate(-offsetX / scale, -offsetY / scale);
+	}
+
+	// Recomputes the scale that makes the remote desktop fit the viewport. With the setting
+	// disabled (or in rail mode) the picture keeps its 1:1 pixel size and stays scrollable.
+	private void updateFitScale()
+	{
+		float fit = 1.0f;
+		if (scaleToFit && !railMode && (width > 0) && (height > 0) && (viewportWidth > 0) &&
+		    (viewportHeight > 0))
+		{
+			final int availableWidth = viewportWidth - touchPointerPaddingWidth;
+			final int availableHeight = viewportHeight - touchPointerPaddingHeight;
+			if ((availableWidth > 0) && (availableHeight > 0))
+			{
+				final float scaleX = (float)availableWidth / (float)width;
+				final float scaleY = (float)availableHeight / (float)height;
+				fit = Math.min(scaleX, scaleY);
+			}
+		}
+
+		final boolean changed = Math.abs(fit - fitScaleFactor) > SCALE_FACTOR_DELTA;
+		fitScaleFactor = fit;
+		updateScaleMatrices();
+
+		if (changed)
+		{
+			if (cursorPixels != null)
+				applyScaledCursor();
+
+			if (zoomChangedListener != null)
+				zoomChangedListener.onZoomChanged(effectiveScale());
+
+			requestLayout();
+		}
+	}
+
 	@Override public void onMeasure(int widthMeasureSpec, int heightMeasureSpec)
 	{
 		Log.v(TAG, width + "x" + height);
-		this.setMeasuredDimension((int)(width * scaleFactor) + touchPointerPaddingWidth,
-		                          (int)(height * scaleFactor) + touchPointerPaddingHeight);
+		final float scale = effectiveScale();
+		int measuredWidth = (int)(width * scale) + touchPointerPaddingWidth;
+		int measuredHeight = (int)(height * scale) + touchPointerPaddingHeight;
+		if (scaleToFit && !railMode && (viewportWidth > 0) && (viewportHeight > 0))
+		{
+			// never smaller than the viewport, so a picture that does not fill it can be centred
+			measuredWidth = Math.max(measuredWidth, viewportWidth);
+			measuredHeight = Math.max(measuredHeight, viewportHeight);
+		}
+		this.setMeasuredDimension(measuredWidth, measuredHeight);
 	}
 
 	// Ask the system to keep its own gestures (three finger swipe, back swipe, ...) away from
@@ -304,6 +448,9 @@ public class SessionView extends View
 	@Override protected void onLayout(boolean changed, int left, int top, int right, int bottom)
 	{
 		super.onLayout(changed, left, top, right, bottom);
+
+		// the view size is known now, so the picture can be centred in it
+		updateScaleMatrices();
 
 		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
 		{
@@ -316,6 +463,7 @@ public class SessionView extends View
 	{
 		super.onDraw(canvas);
 
+		updateScaleMatrices();
 		canvas.save();
 		canvas.concat(scaleMatrix);
 		canvas.drawColor(Color.BLACK);
@@ -330,6 +478,7 @@ public class SessionView extends View
 	private MotionEvent mapTouchEvent(MotionEvent event)
 	{
 		MotionEvent mappedEvent = MotionEvent.obtain(event);
+		updateScaleMatrices();
 		float[] coordinates = { mappedEvent.getX(), mappedEvent.getY() };
 		invScaleMatrix.mapPoints(coordinates);
 		mappedEvent.setLocation(coordinates[0], coordinates[1]);
@@ -340,6 +489,7 @@ public class SessionView extends View
 	private MotionEvent mapDoubleTouchEvent(MotionEvent event)
 	{
 		MotionEvent mappedEvent = MotionEvent.obtain(event);
+		updateScaleMatrices();
 		float[] coordinates = { (mappedEvent.getX(0) + mappedEvent.getX(1)) / 2,
 			                    (mappedEvent.getY(0) + mappedEvent.getY(1)) / 2 };
 		invScaleMatrix.mapPoints(coordinates);
@@ -424,6 +574,7 @@ public class SessionView extends View
 	// Maps a single contact into session coordinates and hands it to the listener.
 	private void sendNativeTouch(int flags, MotionEvent event, int index)
 	{
+		updateScaleMatrices();
 		final float[] coordinates = { event.getX(index), event.getY(index) };
 		invScaleMatrix.mapPoints(coordinates);
 		int x = (int)coordinates[0];
@@ -572,13 +723,13 @@ public class SessionView extends View
 
 	private void applyScaledCursor()
 	{
-		int scaledWidth = Math.max(1, (int)(cursorWidth * scaleFactor));
-		int scaledHeight = Math.max(1, (int)(cursorHeight * scaleFactor));
+		final float scale = effectiveScale();
+		int scaledWidth = Math.max(1, (int)(cursorWidth * scale));
+		int scaledHeight = Math.max(1, (int)(cursorHeight * scale));
 		Bitmap bm =
 		    Bitmap.createBitmap(cursorPixels, cursorWidth, cursorHeight, Bitmap.Config.ARGB_8888);
 		Bitmap scaled = Bitmap.createScaledBitmap(bm, scaledWidth, scaledHeight, true);
-		PointerIcon icon =
-		    PointerIcon.create(scaled, cursorHotX * scaleFactor, cursorHotY * scaleFactor);
+		PointerIcon icon = PointerIcon.create(scaled, cursorHotX * scale, cursorHotY * scale);
 		setPointerIcon(icon);
 	}
 

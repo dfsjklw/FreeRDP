@@ -271,6 +271,10 @@ public class SessionActivity extends AppCompatActivity
 				    screen_height = scrollView.getHeight() - scrollView.getPaddingTop() -
 				                    scrollView.getPaddingBottom();
 
+				    // the available area drives "scale to fit" (rotation, keyboard, ...)
+				    if (sessionView != null)
+					    sessionView.setViewport(screen_width, screen_height);
+
 				    // start session
 				    if (!sessionRunning && getIntent() != null)
 				    {
@@ -955,6 +959,9 @@ public class SessionActivity extends AppCompatActivity
 	{
 		Log.v(TAG, "bindSession called");
 		session.setUIEventListener(this);
+		// a bookmarked resolution that differs from the screen is scaled up to fill it
+		sessionView.setScaleToFit(ApplicationSettingsActivity.getScaleToFit(this));
+		sessionView.setViewport(screen_width, screen_height);
 		sessionView.onSurfaceChange(session);
 		scrollView.requestLayout();
 

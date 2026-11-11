@@ -31,6 +31,8 @@
     <string name="session_net_stats_unknown_rtt">延迟 -- ms · %1$.2f MB/s · %2$.1f FPS</string>
     <string name="settings_ui_network_stats">网络性能监控</string>
     <string name="settings_ui_network_stats_summary">在画面角落显示远程会话的延迟、吞吐率与帧率。</string>
+    <string name="settings_ui_scale_to_fit">画面缩放以适应屏幕</string>
+    <string name="settings_ui_scale_to_fit_summary">当远程桌面分辨率与屏幕不一致时等比缩放，使其铺满屏幕；仍可在此基础上双指缩放。</string>
     <!-- List section headers -->
     <!-- Search strings -->
     <!-- List placeholder labels -->

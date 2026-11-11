@@ -333,10 +333,14 @@ public class SessionInputManager
 	private Point mapScreenCoordToSessionCoord(int x, int y)
 	{
 		View container = scrollView.getChildCount() > 0 ? scrollView.getChildAt(0) : sessionView;
-		int mappedX = (int)((float)(x - container.getLeft() + scrollView.getScrollX()) /
-		                    sessionView.getZoom());
-		int mappedY = (int)((float)(y - container.getTop() + scrollView.getScrollY()) /
-		                    sessionView.getZoom());
+		// the picture may be scaled to fit the screen and centred inside the session view
+		final float scale = sessionView.getDisplayedScale();
+		final float viewX = x - container.getLeft() + scrollView.getScrollX() -
+		                    sessionView.getDisplayOffsetX();
+		final float viewY = y - container.getTop() + scrollView.getScrollY() -
+		                    sessionView.getDisplayOffsetY();
+		int mappedX = (int)(viewX / scale);
+		int mappedY = (int)(viewY / scale);
 		if (bitmap != null)
 		{
 			if (mappedX < 0)

@@ -31,6 +31,8 @@
     <string name="session_net_stats_unknown_rtt">延遲 -- ms · %1$.2f MB/s · %2$.1f FPS</string>
     <string name="settings_ui_network_stats">網路效能監控</string>
     <string name="settings_ui_network_stats_summary">在畫面角落顯示遠端連線的延遲、吞吐量與影格率。</string>
+    <string name="settings_ui_scale_to_fit">畫面縮放以適應螢幕</string>
+    <string name="settings_ui_scale_to_fit_summary">當遠端桌面解析度與螢幕不一致時等比縮放，使其填滿螢幕；仍可在此基礎上雙指縮放。</string>
     <!-- List section headers -->
     <!-- Search strings -->
     <!-- List placeholder labels -->

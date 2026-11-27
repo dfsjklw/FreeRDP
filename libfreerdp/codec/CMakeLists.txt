@@ -85,6 +85,12 @@ if(WITH_GFX_AV2)
   list(APPEND CODEC_SRCS av2.c)
 endif()
 
+if(WITH_GFX_AZURE)
+  include(WarnExperimental)
+  warn_experimental("HEVC codec support for GFX channel" "-DWITH_GFX_AZURE=OFF")
+  list(APPEND CODEC_SRCS hevc.c)
+endif()
+
 set(CODEC_SSE3_SRCS sse/rfx_sse2.c sse/rfx_sse2.h sse/nsc_sse2.c sse/nsc_sse2.h)
 
 set(CODEC_NEON_SRCS neon/rfx_neon.c neon/rfx_neon.h neon/nsc_neon.c neon/nsc_neon.h)
@@ -144,6 +150,8 @@ if(FAAC_FOUND)
   freerdp_pc_add_requires_private("faac")
 endif()
 
+cmake_dependent_option(WITH_AOM "[AV1] compile with AOM" OFF "WITH_GFX_AV1" OFF)
+cmake_dependent_option(WITH_DAV1D "[AV1] compile with DAV1D" OFF "WITH_GFX_AV1" OFF)
 if(WITH_AOM AND AOM_FOUND)
   add_compile_definitions(WITH_LIBAOM)
   list(APPEND CODEC_LIBS aom)
@@ -166,9 +174,31 @@ if(WITH_GFX_AV1)
   endif()
 endif()
 
+# Hardware AV1 decoding on Apple silicon (M3, A17 Pro and later); dav1d or libaom stays the
+# fallback for older machines and streams the hardware doesn't take.
+set(_av1_software_decoder OFF)
+if((WITH_DAV1D AND DAV1D_FOUND) OR (WITH_AOM AND AOM_FOUND))
+  set(_av1_software_decoder ON)
+endif()
 cmake_dependent_option(
-  WITH_AVM_ENCODER "libavm has its encoder (OFF for a decoder-only libavm)" ON "WITH_GFX_AV2;WITH_AVM" OFF
+  WITH_AV1_VIDEOTOOLBOX "[AV1] decode with Apple VideoToolbox when the hardware can" ON
+  "WITH_GFX_AV1;_videotoolbox_platform_supported;_av1_software_decoder" OFF
 )
+if(WITH_AV1_VIDEOTOOLBOX)
+  add_compile_definitions(WITH_AV1_VIDEOTOOLBOX)
+  list(APPEND CODEC_SRCS av1_videotoolbox.c av1_videotoolbox.h)
+  find_library(VIDEOTOOLBOX_FRAMEWORK VideoToolbox REQUIRED)
+  find_library(COREMEDIA_FRAMEWORK CoreMedia REQUIRED)
+  find_library(COREVIDEO_FRAMEWORK CoreVideo REQUIRED)
+  find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+  list(APPEND CODEC_LIBS ${VIDEOTOOLBOX_FRAMEWORK} ${COREMEDIA_FRAMEWORK} ${COREVIDEO_FRAMEWORK}
+       ${COREFOUNDATION_FRAMEWORK}
+  )
+  message(STATUS "AV1 decoder: VideoToolbox first")
+endif()
+
+cmake_dependent_option(WITH_AVM "[AV2] compile with AVM" OFF "WITH_GFX_AV2" OFF)
+cmake_dependent_option(WITH_DAV2D "[AV2] compile with DAV2D" OFF "WITH_GFX_AV2" OFF)
 if(WITH_GFX_AV2)
   if(WITH_AVM AND AVM_FOUND)
     add_compile_definitions(WITH_LIBAVM)
@@ -178,6 +208,7 @@ if(WITH_GFX_AV2)
     # a libavm built with CONFIG_AV2_ENCODER=0 decodes only (a client, a
     # browser): it has neither the encoder's headers nor its functions, and AV2
     # encoding is then unavailable
+    option(WITH_AVM_ENCODER "libavm has its encoder (OFF for a decoder-only libavm)" ON)
     if(WITH_AVM_ENCODER)
       add_compile_definitions(WITH_LIBAVM_ENCODER)
     endif()
@@ -197,6 +228,7 @@ if(WITH_GFX_AV2)
   endif()
 endif()
 
+option(WITH_YUV "compile with YUV" OFF)
 if(WITH_YUV AND YUV_FOUND)
   add_compile_definitions(WITH_LIBYUV)
   list(APPEND CODEC_LIBS yuv)

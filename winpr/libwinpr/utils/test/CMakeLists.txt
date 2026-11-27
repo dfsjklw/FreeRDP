@@ -24,12 +24,14 @@ set(${MODULE_PREFIX}_TESTS
     TestSAM.c
     TestWLog.c
     TestWLogCallback.c
+    TestWLogTags.c
     TestHashTable.c
     TestBufferPool.c
     TestStreamPool.c
     TestMessageQueue.c
     TestMessagePipe.c
     TestI18n.c
+    TestCom.c
 )
 
 if(WITH_WINPR_JSON)

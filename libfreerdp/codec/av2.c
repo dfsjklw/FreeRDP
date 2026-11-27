@@ -15,10 +15,14 @@
  * limitations under the License.
  */
 
+#include <winpr/sysinfo.h>
+
 #include <freerdp/codec/av2.h>
 #include <freerdp/primitives.h>
 #include <freerdp/log.h>
 #include <freerdp/codec/region.h>
+
+#include "h264.h"
 
 #define TAG FREERDP_TAG("codec.av2")
 
@@ -83,6 +87,10 @@ struct S_FREERDP_AV2_CONTEXT
 	avm_codec_enc_cfg_t ecfg;
 	avm_codec_pts_t framecount;
 	avm_enc_frame_flags_t eflags;
+	UINT32 qp;          /* FREERDP_AV2_CONTEXT_OPTION_QP, 0: libavm's */
+	UINT32 speed;       /* FREERDP_AV2_CONTEXT_OPTION_SPEED, UINT32_MAX: by usage */
+	UINT32 tileColumns; /* FREERDP_AV2_CONTEXT_OPTION_TILE_COLUMNS, log2 */
+	UINT32 dpbSize;     /* FREERDP_AV2_CONTEXT_OPTION_DPB_SIZE, 0: libavm's */
 #endif
 	avm_codec_flags_t flags;
 	avm_codec_iface_t* iface;
@@ -110,41 +118,6 @@ static void av2_avm_destroy(FREERDP_AV2_CONTEXT* av2)
 #endif
 
 #if defined(AV2_ENCODER_LIBAVM)
-
-WINPR_ATTR_NODISCARD
-static BOOL allocate_h264_metablock(UINT32 QP, RECTANGLE_16* rectangles,
-                                    RDPGFX_H264_METABLOCK* meta, size_t count)
-{
-	/* [MS-RDPEGFX] 2.2.4.4.2 RDPGFX_AVC420_QUANT_QUALITY */
-	if (!meta || (QP > UINT8_MAX))
-	{
-		free(rectangles);
-		return FALSE;
-	}
-
-	meta->regionRects = rectangles;
-	if (count == 0)
-		return TRUE;
-
-	if (count > UINT32_MAX)
-		return FALSE;
-
-	meta->quantQualityVals = calloc(count, sizeof(RDPGFX_H264_QUANT_QUALITY));
-
-	if (!meta->quantQualityVals || !meta->regionRects)
-		return FALSE;
-	meta->numRegionRects = (UINT32)count;
-	for (size_t x = 0; x < count; x++)
-	{
-		RDPGFX_H264_QUANT_QUALITY* cur = &meta->quantQualityVals[x];
-		cur->qp = (UINT8)QP;
-
-		/* qpVal bit 6 and 7 are flags, so mask them out here.
-		 * qualityVal is [0-100] so 100 - qpVal [0-64] is always in range */
-		cur->qualityVal = 100 - (QP & 0x3F);
-	}
-	return TRUE;
-}
 
 WINPR_ATTR_NODISCARD
 static BOOL av2_avm_control(FREERDP_AV2_CONTEXT* av2, int id, const char* name, int value)
@@ -216,11 +189,39 @@ BOOL freerdp_av2_context_set_option(FREERDP_AV2_CONTEXT* av2, FREERDP_AV2_CONTEX
 				return FALSE;
 			av2->ecfg.g_usage = value;
 			break;
+		case FREERDP_AV2_CONTEXT_OPTION_QP:
+			if (!av2->encoder || (value > 255))
+				return FALSE;
+			av2->qp = value;
+			break;
+		case FREERDP_AV2_CONTEXT_OPTION_THREADS:
+			if (!av2->encoder || (value > 64))
+				return FALSE;
+			av2->ecfg.g_threads = (value > 0) ? value : 1;
+			break;
+		case FREERDP_AV2_CONTEXT_OPTION_SPEED:
+			if (!av2->encoder || ((value > 10) && (value != UINT32_MAX)))
+				return FALSE;
+			av2->speed = value;
+			break;
+		case FREERDP_AV2_CONTEXT_OPTION_TILE_COLUMNS:
+			if (!av2->encoder || (value > 6))
+				return FALSE;
+			av2->tileColumns = value;
+			break;
+		case FREERDP_AV2_CONTEXT_OPTION_DPB_SIZE:
+			if (!av2->encoder || (value > 16))
+				return FALSE;
+			av2->dpbSize = value;
+			break;
 		default:
 			WLog_Print(av2->log, WLOG_ERROR, "Unknown FREERDP_AV2_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);
 			return TRUE;
 	}
+	/* before the first reset only kept: the encoder starts once, with all of them */
+	if (!av2->initialized)
+		return TRUE;
 	return freerdp_av2_context_reset(av2, av2->ecfg.g_w, av2->ecfg.g_h);
 #else
 	WLog_Print(av2->log, WLOG_WARN,
@@ -263,12 +264,33 @@ UINT32 freerdp_av2_context_get_option(FREERDP_AV2_CONTEXT* av2, FREERDP_AV2_CONT
 			if (!av2->encoder)
 				return 0;
 			return av2->ecfg.g_usage;
+		case FREERDP_AV2_CONTEXT_OPTION_QP:
+			if (!av2->encoder)
+				return 0;
+			return av2->qp;
+		case FREERDP_AV2_CONTEXT_OPTION_THREADS:
+			if (!av2->encoder)
+				return 0;
+			return av2->ecfg.g_threads;
+		case FREERDP_AV2_CONTEXT_OPTION_SPEED:
+			if (!av2->encoder)
+				return 0;
+			return av2->speed;
+		case FREERDP_AV2_CONTEXT_OPTION_TILE_COLUMNS:
+			if (!av2->encoder)
+				return 0;
+			return av2->tileColumns;
+		case FREERDP_AV2_CONTEXT_OPTION_DPB_SIZE:
+			if (!av2->encoder)
+				return 0;
+			return av2->dpbSize;
 		default:
 			WLog_Print(av2->log, WLOG_ERROR, "Unknown FREERDP_AV2_CONTEXT_OPTION[0x%08" PRIx32 "]",
 			           option);
 			return 0;
 	}
 #else
+	WINPR_UNUSED(av2);
 	WINPR_UNUSED(option);
 	return 0;
 #endif
@@ -583,12 +605,6 @@ static INT32 av2_convert(FREERDP_AV2_CONTEXT* av2, av2_planes* planes, BYTE* pDs
 }
 
 #if defined(AV2_DECODER_DAV2D)
-static void av2_dav2d_data_free(WINPR_ATTR_UNUSED const uint8_t* buf,
-                                WINPR_ATTR_UNUSED void* cookie)
-{
-	/* pSrcData is owned by the caller of freerdp_av2_decompress(), dav2d must not free it. */
-}
-
 /* Return: TRUE if a picture was converted, FALSE if none was ready (EAGAIN), <0 on error. */
 static INT32 av2_dav2d_drain_one(FREERDP_AV2_CONTEXT* av2, BYTE* pDstData, DWORD DstFormat,
                                  UINT32 nDstStep, UINT32 nDstWidth, UINT32 nDstHeight,
@@ -647,13 +663,18 @@ INT32 freerdp_av2_decompress(FREERDP_AV2_CONTEXT* av2, const BYTE* pSrcData, UIN
 		return -2;
 
 #if defined(AV2_DECODER_DAV2D)
+	/* dav2d holds on to its input beyond this call (the OBUs behind a picture that was refused,
+	 * the tile groups of a frame that is not complete yet), but pSrcData is owned by the caller
+	 * and only valid until we return: the decoder gets its own, reference counted copy. */
 	Dav2dData data = WINPR_C_ARRAY_INIT;
-	const int wrc = dav2d_data_wrap(&data, pSrcData, SrcSize, av2_dav2d_data_free, nullptr);
-	if (wrc < 0)
+	uint8_t* copy = dav2d_data_create(&data, SrcSize);
+	if (!copy)
 	{
-		WLog_Print(av2->log, WLOG_WARN, "dav2d_data_wrap: %d", wrc);
+		WLog_Print(av2->log, WLOG_WARN, "dav2d_data_create: %" PRIu32 " bytes failed", SrcSize);
 		return -1;
 	}
+	if (SrcSize > 0)
+		memcpy(copy, pSrcData, SrcSize);
 
 	while (data.sz > 0)
 	{
@@ -673,6 +694,7 @@ INT32 freerdp_av2_decompress(FREERDP_AV2_CONTEXT* av2, const BYTE* pSrcData, UIN
 			return rc;
 		}
 	}
+	dav2d_data_unref(&data);
 
 	/* Drain any picture the decoder buffered internally before it consumed the last input. */
 	for (;;)
@@ -725,6 +747,29 @@ INT32 freerdp_av2_decompress(FREERDP_AV2_CONTEXT* av2, const BYTE* pSrcData, UIN
 #endif
 }
 
+#if defined(WITH_LIBAVM)
+/* Decoder threads: with row-mt they share the superblock rows of a tile. Measured on an Apple M5
+ * (libavm 20261106.1, 1080p/1440p screen content): 1.5-1.6x at 4 threads, flat above 3-4. */
+#define AV2_AVM_DECODER_MAX_THREADS 4
+
+static unsigned int av2_avm_decoder_threads(void)
+{
+#if defined(__EMSCRIPTEN__)
+	/* libavm's default, no workers: in the browser it has threads only where the page is built
+	 * for them */
+	return 0;
+#else
+	SYSTEM_INFO sysInfo = WINPR_C_ARRAY_INIT;
+	GetNativeSystemInfo(&sysInfo);
+	if (sysInfo.dwNumberOfProcessors < 1)
+		return 1;
+	if (sysInfo.dwNumberOfProcessors > AV2_AVM_DECODER_MAX_THREADS)
+		return AV2_AVM_DECODER_MAX_THREADS;
+	return sysInfo.dwNumberOfProcessors;
+#endif
+}
+#endif
+
 BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width, UINT32 height)
 {
 	if (av2->encoder)
@@ -754,13 +799,47 @@ BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width, UINT32 he
 		}
 		av2->initialized = true;
 
-		/* A remote desktop: screen content, the fastest preset of the usage */
-		const int cpuUsed = (av2->ecfg.g_usage == AVM_USAGE_REALTIME) ? 9 : 6;
-		if (!av2_avm_control(av2, AVME_SET_CPUUSED, "AVME_SET_CPUUSED", cpuUsed) ||
-		    !av2_avm_control(av2, AV2E_SET_TUNE_CONTENT, "AV2E_SET_TUNE_CONTENT",
+		/* A remote desktop: screen content, the fastest preset of the usage unless set */
+		int cpuUsed = (av2->ecfg.g_usage == AVM_USAGE_REALTIME) ? 9 : 6;
+		if (av2->speed != UINT32_MAX)
+			cpuUsed = (int)av2->speed;
+		if ((avm_codec_control(&av2->ctx, AVME_SET_CPUUSED, cpuUsed) != AVM_CODEC_OK) &&
+		    (cpuUsed > 9))
+		{
+			/* speed 10 is newer than libavm v1.0.0, and realtime only */
+			WLog_Print(av2->log, WLOG_WARN, "AVME_SET_CPUUSED %d refused: 9 instead", cpuUsed);
+			cpuUsed = 9;
+			if (!av2_avm_control(av2, AVME_SET_CPUUSED, "AVME_SET_CPUUSED", cpuUsed))
+				return FALSE;
+		}
+		if (!av2_avm_control(av2, AV2E_SET_TUNE_CONTENT, "AV2E_SET_TUNE_CONTENT",
 		                     AVM_CONTENT_SCREEN) ||
-		    !av2_avm_control(av2, AV2E_SET_ROW_MT, "AV2E_SET_ROW_MT", 1))
+		    !av2_avm_control(av2, AV2E_SET_ROW_MT, "AV2E_SET_ROW_MT", 1) ||
+		    !av2_avm_control(av2, AV2E_SET_TILE_COLUMNS, "AV2E_SET_TILE_COLUMNS",
+		                     (int)av2->tileColumns))
 			return FALSE;
+		/* Q: the quantizer of every frame; CQ: the best it may get, a bit rate on top */
+		if (((av2->ecfg.rc_end_usage == AVM_Q) || (av2->ecfg.rc_end_usage == AVM_CQ)) &&
+		    (av2->qp > 0) && !av2_avm_control(av2, AVME_SET_QP, "AVME_SET_QP", (int)av2->qp))
+			return FALSE;
+
+		/* Reduced reference frame motion vectors: screen content decodes 3-4 % faster for about
+		 * the same bytes and quality (Apple M5, libavm 20261106.1). A sequence header field,
+		 * set by its key: the encoder_cfg field only counts with init_by_cfg_file. */
+		if (avm_codec_set_option(&av2->ctx, "reduced-ref-frame-mvs-mode", "1") != AVM_CODEC_OK)
+			WLog_Print(av2->log, WLOG_WARN, "reduced-ref-frame-mvs-mode refused: %s",
+			           avm_codec_error(&av2->ctx));
+		/* Each reference frame is kept whole, in 16 bits with a border: the setting that
+		 * decides most of the encoder's memory. libavm has no control for it, only the
+		 * option avmenc's --dpb-size sets, before the first frame. */
+		if (av2->dpbSize > 0)
+		{
+			char dpb[8] = WINPR_C_ARRAY_INIT;
+			(void)_snprintf(dpb, sizeof(dpb), "%" PRIu32, av2->dpbSize);
+			if (avm_codec_set_option(&av2->ctx, "dpb-size", dpb) != AVM_CODEC_OK)
+				WLog_Print(av2->log, WLOG_WARN, "dpb-size %s refused: %s", dpb,
+				           avm_codec_error(&av2->ctx));
+		}
 
 		av2->framecount = 0;
 		av2->eflags = AVM_EFLAG_FORCE_KF;
@@ -802,6 +881,7 @@ BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width, UINT32 he
 
 		av2->dcfg.w = width;
 		av2->dcfg.h = height;
+		av2->dcfg.threads = av2_avm_decoder_threads();
 		const avm_codec_err_t rc =
 		    avm_codec_dec_init(&av2->ctx, av2->iface, &av2->dcfg, av2->flags);
 		if (rc != AVM_CODEC_OK)
@@ -810,6 +890,12 @@ BOOL freerdp_av2_context_reset(FREERDP_AV2_CONTEXT* av2, UINT32 width, UINT32 he
 			return FALSE;
 		}
 		av2->initialized = true;
+		/* Without row-mt libavm starts no worker for a single tile, the threads stay idle. The
+		 * workers run inside avm_codec_decode(): the picture still comes out of the same call. */
+		if ((av2->dcfg.threads > 1) &&
+		    (avm_codec_control(&av2->ctx, AV2D_SET_ROW_MT, 1) != AVM_CODEC_OK))
+			WLog_Print(av2->log, WLOG_WARN, "AV2D_SET_ROW_MT refused: %s",
+			           avm_codec_error(&av2->ctx));
 #else
 		WLog_Print(av2->log, WLOG_WARN,
 		           "This build does not support AV2 decoding. Recompile with '-DWITH_DAV2D=ON' "
@@ -900,6 +986,7 @@ FREERDP_AV2_CONTEXT* freerdp_av2_context_new(BOOL Compressor)
 		ctx->ecfg.g_profile = AV2_PROFILE_MAIN_420_10_IP0;
 		ctx->ecfg.g_bit_depth = AVM_BITS_8;
 		ctx->ecfg.g_input_bit_depth = 8;
+		ctx->speed = UINT32_MAX;
 #else
 		WLog_Print(ctx->log, WLOG_ERROR,
 		           "AV2 encoder requires libavm with its encoder, recompile with '-DWITH_AVM=ON'");

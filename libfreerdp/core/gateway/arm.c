@@ -77,6 +77,11 @@ typedef struct rdp_arm rdpArm;
  * The arrays are accessed by index, which (depending on the JSON backend) is O(n) per element. */
 #define ARM_MAX_TARGET_ADDRESSES 1024
 
+/* Upper limit for redirectedUsername in bytes (UTF-8). The name replaces the user name of the
+ * session and is later written to length limited fields (RDSTLS, Client Info, licensing), a
+ * Server Redirection PDU limits its UserName to 512 bytes as well. */
+#define ARM_MAX_REDIRECTED_USERNAME_LENGTH 512
+
 WINPR_ATTR_NODISCARD
 static BOOL arm_tls_connect(rdpArm* arm, rdpTls* tls, UINT32 timeout)
 {
@@ -549,11 +554,11 @@ static BOOL arm_pick_base64Utf16Field(wLog* log, const WINPR_JSON* json, const c
 
 	WINPR_JSON* node = WINPR_JSON_GetObjectItemCaseSensitive(json, name);
 	if (!node || !WINPR_JSON_IsString(node))
-		return TRUE;
+		return FALSE;
 
 	const char* nodeValue = WINPR_JSON_GetStringValue(node);
 	if (!nodeValue)
-		return TRUE;
+		return FALSE;
 
 	BYTE* output1 = nullptr;
 	size_t len1 = 0;
@@ -652,7 +657,7 @@ static BOOL arm_parse_ipv6(rdpSettings* settings, WINPR_JSON* ipv6, size_t* pAdd
 			return FALSE;
 		}
 
-		if (!utils_is_valid_ip(addr) && !winpr_str_is_valid_hostname(addr))
+		if (!freerdp_is_valid_ip(addr) && !winpr_str_is_valid_hostname(addr))
 		{
 			WLog_ERR(TAG, "TargetNetAddress[%" PRIuz "]: %s not an FQDN or IP", j, addr);
 			return FALSE;
@@ -697,7 +702,7 @@ static BOOL arm_parse_ipv4(rdpSettings* settings, WINPR_JSON* ipv4, size_t* pAdd
 					return FALSE;
 				}
 
-				if (!utils_is_valid_ip(publicIp))
+				if (!freerdp_is_valid_ip(publicIp))
 				{
 					WLog_ERR(TAG, "publicIpAddress value %s: not a valid IP", publicIp);
 					return FALSE;
@@ -721,7 +726,7 @@ static BOOL arm_parse_ipv4(rdpSettings* settings, WINPR_JSON* ipv4, size_t* pAdd
 					WLog_ERR(TAG, "Exceeded TargetNetAddresses, parsing failed");
 					return FALSE;
 				}
-				if (!utils_is_valid_ip(privateIp))
+				if (!freerdp_is_valid_ip(privateIp))
 				{
 					WLog_ERR(TAG, "privateIpAddress value %s: not a valid IP", privateIp);
 					return FALSE;
@@ -1042,6 +1047,13 @@ static BOOL arm_fill_gateway_parameters(rdpArm* arm, const char* message, size_t
 			WINPR_JSON* userNameNode = WINPR_JSON_GetObjectItemCaseSensitive(json, key);
 			if (userNameNode)
 				userName = WINPR_JSON_GetStringValue(userNameNode);
+			if (userName && (strnlen(userName, ARM_MAX_REDIRECTED_USERNAME_LENGTH + 1) >
+			                 ARM_MAX_REDIRECTED_USERNAME_LENGTH))
+			{
+				WLog_Print(arm->log, WLOG_ERROR, "%s exceeds the limit of %d bytes", key,
+				           ARM_MAX_REDIRECTED_USERNAME_LENGTH);
+				goto fail;
+			}
 			if (!freerdp_settings_set_string(settings, FreeRDP_RedirectionUsername, userName))
 				goto fail;
 		}
@@ -1078,7 +1090,13 @@ static BOOL arm_fill_gateway_parameters(rdpArm* arm, const char* message, size_t
 	}
 
 	if (freerdp_settings_get_bool(settings, FreeRDP_AadSecurity))
+	{
+		/* The profile identifies the desktop, the broker identifies the selected session host. */
+		WINPR_JSON* id = WINPR_JSON_GetObjectItemCaseSensitive(json, "deviceId");
+		aad_set_arm_device_id(arm->context->rdp->aad,
+		                      WINPR_JSON_IsString(id) ? WINPR_JSON_GetStringValue(id) : nullptr);
 		status = TRUE;
+	}
 	else
 		status = arm_fill_rdstls(arm, settings, json, redirectedServerCert);
 

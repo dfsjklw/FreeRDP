@@ -543,8 +543,8 @@ static int rpc_channel_rpch_init(RpcClient* client, RpcChannel* channel, const c
 		if (guid)
 		{
 			char buffer[64] = WINPR_C_ARRAY_INIT;
-			const BOOL rc = http_context_append_pragma(http, "SessionId=%s",
-			                                           guid2str(guid, buffer, sizeof(buffer)));
+			const BOOL rc = http_context_append_pragma(
+			    http, "SessionId=%s", freerdp_guid2str(guid, buffer, sizeof(buffer)));
 			if (!rc)
 				return -1;
 		}
@@ -728,9 +728,17 @@ static BOOL rpc_channel_tls_connect(RpcChannel* channel, UINT32 timeout)
 	if (port > UINT16_MAX)
 		return FALSE;
 
-	channel->tls->hostname = host;
-	channel->tls->port = WINPR_ASSERTING_INT_CAST(UINT16, port);
-	channel->tls->isGatewayTransport = TRUE;
+	if (channel->tls)
+		return FALSE;
+
+	rdpTls* tls = channel->tls = freerdp_tls_new(context);
+
+	if (!tls)
+		return FALSE;
+
+	tls->hostname = host;
+	tls->port = WINPR_ASSERTING_INT_CAST(UINT16, port);
+	tls->isGatewayTransport = TRUE;
 	return utils_tls_connect(context, channel->tls, channel->rpc->log, channel->client->host,
 	                         channel->client->port, TRUE, timeout);
 }
@@ -919,4 +927,24 @@ void rpc_free(rdpRpc* rpc)
 		rpc_virtual_connection_free(rpc->VirtualConnection);
 		free(rpc);
 	}
+}
+
+const char* rpc_client_call_state_str(uint32_t state)
+{
+#define EVCASE(x) \
+	case x:       \
+		return #x
+	switch (state)
+	{
+		EVCASE(RPC_CLIENT_CALL_STATE_INITIAL);
+		EVCASE(RPC_CLIENT_CALL_STATE_SEND_PDUS);
+		EVCASE(RPC_CLIENT_CALL_STATE_DISPATCHED);
+		EVCASE(RPC_CLIENT_CALL_STATE_RECEIVE_PDU);
+		EVCASE(RPC_CLIENT_CALL_STATE_COMPLETE);
+		EVCASE(RPC_CLIENT_CALL_STATE_FAULT);
+		EVCASE(RPC_CLIENT_CALL_STATE_FINAL);
+		default:
+			return "RPC_CLIENT_CALL_STATE_UNKNOWN";
+	}
+#undef EVCASE
 }

@@ -38,6 +38,7 @@
 
 #include <freerdp/addin.h>
 #include <freerdp/channels/log.h>
+#include <freerdp/codec/h264.h>
 
 #include "rdpgfx_common.h"
 #include "rdpgfx_codec.h"
@@ -221,13 +222,28 @@ static BOOL delete_surface(const void* key, void* value, void* arg)
 
 static void free_surfaces(RdpgfxClientContext* context, wHashTable* SurfaceTable)
 {
+	ULONG_PTR* pKeys = nullptr;
+
 	WINPR_ASSERT(context);
-	if (!HashTable_Foreach(SurfaceTable, delete_surface, context))
+
+	/* Do not use HashTable_Foreach here: it keeps the (synchronized) table locked while
+	 * context->DeleteSurface is called, which acquires context->mux. All other users
+	 * (GetSurfaceData, GetSurfaceIds, SetSurfaceData) take context->mux first and the
+	 * table lock second, so iterate over a snapshot of the keys instead. */
+	const size_t count = HashTable_GetKeys(SurfaceTable, &pKeys);
+
+	for (size_t index = 0; index < count; index++)
 	{
-		RDPGFX_PLUGIN* gfx = (RDPGFX_PLUGIN*)context->handle;
-		WINPR_ASSERT(gfx);
-		WLog_Print(gfx->base.log, WLOG_WARN, "delete_surface failed");
+		if (!delete_surface((const void*)pKeys[index], nullptr, context))
+		{
+			RDPGFX_PLUGIN* gfx = (RDPGFX_PLUGIN*)context->handle;
+			WINPR_ASSERT(gfx);
+			WLog_Print(gfx->base.log, WLOG_WARN, "delete_surface failed");
+			break;
+		}
 	}
+
+	free(pKeys);
 }
 
 static UINT evict_cache_slots(RdpgfxClientContext* context, UINT16 MaxCacheSlots, void** CacheSlots)
@@ -272,6 +288,8 @@ static UINT rdpgfx_send_caps_advertise_pdu(RdpgfxClientContext* context,
 	if (!gfx || !gfx->base.listener_callback)
 		return ERROR_BAD_ARGUMENTS;
 
+	memset(gfx->allowedCodecs, FALSE, sizeof(gfx->allowedCodecs));
+
 	GENERIC_CHANNEL_CALLBACK* callback = gfx->base.listener_callback->channel_callback;
 
 	RDPGFX_HEADER header = { .flags = 0,
@@ -303,8 +321,10 @@ static UINT rdpgfx_send_caps_advertise_pdu(RdpgfxClientContext* context,
 	{
 		const RDPGFX_CAPSET* capsSet = &(pdu->capsSets[index]);
 
-		WLog_Print(gfx->base.log, WLOG_DEBUG, "Sending %s [0x%08" PRIx32 "] flags=0x%08" PRIx32,
-		           rdpgfx_caps_version_str(capsSet->version), capsSet->version, capsSet->flags);
+		char buffer[128] = WINPR_C_ARRAY_INIT;
+		WLog_Print(gfx->base.log, WLOG_DEBUG, "Sending %s [0x%08" PRIx32 "] flags=%s",
+		           rdpgfx_caps_version_str(capsSet->version), capsSet->version,
+		           rdpgfx_caps_flags_str(capsSet->flags, buffer, sizeof(buffer)));
 
 		Stream_Write_UINT32(s, capsSet->version); /* version (4 bytes) */
 		Stream_Write_UINT32(s, capsSet->length);  /* capsDataLength (4 bytes) */
@@ -375,6 +395,24 @@ static RDPGFX_CAPSET* nextCapset(RDPGFX_CAPS_ADVERTISE_PDU* pdu, size_t count)
 	return &pdu->capsSets[pdu->capsSetCount++];
 }
 
+#if defined(WITH_GFX_AZURE)
+/* Only offer HEVC if it can be decoded: a server confirming it sends HEVC420 frames. */
+WINPR_ATTR_NODISCARD
+static BOOL rdpgfx_hevc_enabled(RDPGFX_PLUGIN* gfx)
+{
+	WINPR_ASSERT(gfx);
+
+	if (!freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxCodecHEVC))
+		return FALSE;
+	if (freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I420, FALSE))
+		return TRUE;
+
+	WLog_Print(gfx->base.log, WLOG_WARN,
+	           "HEVC mode enabled, but decoder does not support it. Disabling.");
+	return FALSE;
+}
+#endif
+
 /**
  * Function description
  *
@@ -434,12 +472,9 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 		if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxSmallCache))
 			capsSet->flags |= RDPGFX_CAPS_FLAG_SMALL_CACHE;
 
-#ifdef WITH_GFX_H264
-
-		if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxH264))
+		if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxH264) &&
+		    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_AVC420, FALSE))
 			capsSet->flags |= RDPGFX_CAPS_FLAG_AVC420_ENABLED;
-
-#endif
 	}
 
 	UINT32 caps10Flags = 0;
@@ -449,145 +484,171 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 		if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxSmallCache))
 			caps10Flags |= RDPGFX_CAPS_FLAG_SMALL_CACHE;
 
-#ifdef WITH_GFX_H264
-
-		if (!freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxAVC444))
+		if (!freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxAVC444) ||
+		    !freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_AVC444, FALSE))
 			caps10Flags |= RDPGFX_CAPS_FLAG_AVC_DISABLED;
+	}
 
-#else
-		caps10Flags |= RDPGFX_CAPS_FLAG_AVC_DISABLED;
-#endif
+	if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_10))
+	{
+		RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
+		if (!capsSet)
+			return ERROR_BAD_CONFIGURATION;
+		capsSet->version = RDPGFX_CAPVERSION_10;
+		capsSet->length = 4;
+		capsSet->flags = caps10Flags;
+	}
 
-		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_10))
+	if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_101))
+	{
+		RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
+		if (!capsSet)
+			return ERROR_BAD_CONFIGURATION;
+		capsSet->version = RDPGFX_CAPVERSION_101;
+		capsSet->length = 0x10;
+		capsSet->flags = 0;
+	}
+
+	if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_102))
+	{
+		RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
+		if (!capsSet)
+			return ERROR_BAD_CONFIGURATION;
+		capsSet->version = RDPGFX_CAPVERSION_102;
+		capsSet->length = 0x4;
+		capsSet->flags = caps10Flags;
+	}
+
+	if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxThinClient))
+	{
+		if ((caps10Flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0)
+			caps10Flags |= RDPGFX_CAPS_FLAG_AVC_THINCLIENT;
+	}
+
+	if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_103))
+	{
+		RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
+		if (!capsSet)
+			return ERROR_BAD_CONFIGURATION;
+		capsSet->version = RDPGFX_CAPVERSION_103;
+		capsSet->length = 0x4;
+		capsSet->flags = caps10Flags & ~RDPGFX_CAPS_FLAG_SMALL_CACHE;
+	}
+
+	if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_104))
+	{
+		RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
+		if (!capsSet)
+			return ERROR_BAD_CONFIGURATION;
+		capsSet->version = RDPGFX_CAPVERSION_104;
+		capsSet->length = 0x4;
+		capsSet->flags = caps10Flags;
+	}
+
+	/* The following capabilities expect support for image scaling.
+	 * Disable these for builds that do not have support for that.
+	 */
+	if (freerdp_image_scaling_supported())
+	{
+		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_105))
 		{
 			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
 			if (!capsSet)
 				return ERROR_BAD_CONFIGURATION;
-			capsSet->version = RDPGFX_CAPVERSION_10;
-			capsSet->length = 4;
-			capsSet->flags = caps10Flags;
-		}
-
-		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_101))
-		{
-			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
-			if (!capsSet)
-				return ERROR_BAD_CONFIGURATION;
-			capsSet->version = RDPGFX_CAPVERSION_101;
-			capsSet->length = 0x10;
-			capsSet->flags = 0;
-		}
-
-		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_102))
-		{
-			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
-			if (!capsSet)
-				return ERROR_BAD_CONFIGURATION;
-			capsSet->version = RDPGFX_CAPVERSION_102;
+			capsSet->version = RDPGFX_CAPVERSION_105;
 			capsSet->length = 0x4;
 			capsSet->flags = caps10Flags;
 		}
 
-		if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxThinClient))
-		{
-			if ((caps10Flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0)
-				caps10Flags |= RDPGFX_CAPS_FLAG_AVC_THINCLIENT;
-		}
-
-		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_103))
+		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_106))
 		{
 			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
 			if (!capsSet)
 				return ERROR_BAD_CONFIGURATION;
-			capsSet->version = RDPGFX_CAPVERSION_103;
-			capsSet->length = 0x4;
-			capsSet->flags = caps10Flags & ~RDPGFX_CAPS_FLAG_SMALL_CACHE;
-		}
-
-		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_104))
-		{
-			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
-			if (!capsSet)
-				return ERROR_BAD_CONFIGURATION;
-			capsSet->version = RDPGFX_CAPVERSION_104;
+			capsSet->version = RDPGFX_CAPVERSION_106;
 			capsSet->length = 0x4;
 			capsSet->flags = caps10Flags;
 		}
 
-		/* The following capabilities expect support for image scaling.
-		 * Disable these for builds that do not have support for that.
-		 */
-		if (freerdp_image_scaling_supported())
-		{
-			if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_105))
-			{
-				RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
-				if (!capsSet)
-					return ERROR_BAD_CONFIGURATION;
-				capsSet->version = RDPGFX_CAPVERSION_105;
-				capsSet->length = 0x4;
-				capsSet->flags = caps10Flags;
-			}
-
-			if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_106))
-			{
-				RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
-				if (!capsSet)
-					return ERROR_BAD_CONFIGURATION;
-				capsSet->version = RDPGFX_CAPVERSION_106;
-				capsSet->length = 0x4;
-				capsSet->flags = caps10Flags;
-			}
-
-			if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_106_ERR))
-			{
-				RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
-				if (!capsSet)
-					return ERROR_BAD_CONFIGURATION;
-				capsSet->version = RDPGFX_CAPVERSION_106_ERR;
-				capsSet->length = 0x4;
-				capsSet->flags = caps10Flags;
-			}
-		}
-
-		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_107))
+		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_106_ERR))
 		{
 			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
 			if (!capsSet)
 				return ERROR_BAD_CONFIGURATION;
-			capsSet->version = RDPGFX_CAPVERSION_107;
+			capsSet->version = RDPGFX_CAPVERSION_106_ERR;
 			capsSet->length = 0x4;
 			capsSet->flags = caps10Flags;
-			if (!freerdp_image_scaling_supported())
-				capsSet->flags |= RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE;
 		}
+	}
+
+	if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_107))
+	{
+		RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
+		if (!capsSet)
+			return ERROR_BAD_CONFIGURATION;
+		capsSet->version = RDPGFX_CAPVERSION_107;
+		capsSet->length = 0x4;
+		capsSet->flags = caps10Flags;
+		if (!freerdp_image_scaling_supported())
+			capsSet->flags |= RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE;
+	}
 
 #if defined(WITH_GFX_AZURE)
+	if (freerdp_image_scaling_supported())
+	{
 		const UINT32 caps[] = { RDPGFX_CAPVERSION_111, RDPGFX_CAPVERSION_112, RDPGFX_CAPVERSION_113,
 			                    RDPGFX_CAPVERSION_115 };
+		const BOOL hevc = rdpgfx_hevc_enabled(gfx);
+		const BOOL hevc444 =
+		    hevc && freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxCodecHEVC444) &&
+		    freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_HEVC_I444, FALSE);
 
 		for (size_t x = 0; x < ARRAYSIZE(caps); x++)
 		{
 			const UINT32 cap = caps[x];
-			if (!rdpgfx_is_capability_filtered(gfx, cap))
+
+			if (rdpgfx_is_capability_filtered(gfx, cap))
+				continue;
+
+			/* the flags differ between the versions, keep them out of caps10Flags */
+			UINT32 flags = caps10Flags;
+
+			/* HEVC420 is valid from RDPGFX_CAPVERSION_112 on. AVC stays enabled: the server
+			 * falls back to it if it has no HEVC encoder. */
+			if (hevc && (cap >= RDPGFX_CAPVERSION_112))
+				flags |= RDPGFX_CAPS_FLAG_HEVC_ENABLE;
+
+			/* HEVC444 is only valid in RDPGFX_CAPVERSION_115 */
+			if (hevc444 && (cap >= RDPGFX_CAPVERSION_115))
+				flags |= RDPGFX_CAPS_FLAG_HEVC_I444;
+
+			/* AVC mixed mode is valid in RDPGFX_CAPVERSION_113 and RDPGFX_CAPVERSION_115.
+			 * The server then mixes AVC420 or AVC444 regions with the other codecs on a
+			 * surface, all of which are decoded already, so offer it whenever AVC is. */
+			if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxCodecAVCMM))
 			{
-				RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
-				if (!capsSet)
-					return ERROR_BAD_CONFIGURATION;
-				capsSet->version = cap;
-				capsSet->length = 0x4;
-				capsSet->flags = caps10Flags;
-				if (!freerdp_image_scaling_supported())
-					capsSet->flags |= RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE;
+				if ((cap >= RDPGFX_CAPVERSION_113) &&
+				    ((flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0))
+					flags |= RDPGFX_CAPS_FLAG_AVCMM_ENABLE;
 			}
+
+			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
+			if (!capsSet)
+				return ERROR_BAD_CONFIGURATION;
+			capsSet->version = cap;
+			capsSet->length = 0x4;
+			capsSet->flags = flags;
+			if (!freerdp_image_scaling_supported())
+				capsSet->flags |= RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE;
 		}
-#endif
 	}
+#endif
 
 #if defined(WITH_GFX_AV1)
 	if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxCodecAV1))
 	{
-		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_FRDP_1))
+		if (freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_AV1_I420, FALSE) &&
+		    !rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_FRDP_1))
 		{
 			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
 			if (!capsSet)
@@ -595,7 +656,11 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 			capsSet->version = RDPGFX_CAPVERSION_FRDP_1;
 			capsSet->length = 0x4;
 
-			capsSet->flags = caps10Flags | RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED;
+			if (freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_AV1_I444, FALSE))
+				capsSet->flags = caps10Flags | RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED;
+			else
+				capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
+
 			const UINT32 profile =
 			    freerdp_settings_get_uint32(gfx->rdpcontext->settings, FreeRDP_GfxCodecAV1Profile);
 			if (profile == 0)
@@ -612,7 +677,8 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 	 * not know it never confirms it. */
 	if (freerdp_settings_get_bool(gfx->rdpcontext->settings, FreeRDP_GfxCodecAV2))
 	{
-		if (!rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_FRDP_2))
+		if (freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_AV2_I420, FALSE) &&
+		    !rdpgfx_is_capability_filtered(gfx, RDPGFX_CAPVERSION_FRDP_2))
 		{
 			RDPGFX_CAPSET* capsSet = nextCapset(&pdu, ARRAYSIZE(capsSets));
 			if (!capsSet)
@@ -620,23 +686,23 @@ static UINT rdpgfx_send_supported_caps(GENERIC_CHANNEL_CALLBACK* callback)
 			capsSet->version = RDPGFX_CAPVERSION_FRDP_2;
 			capsSet->length = 0x4;
 
-			const UINT32 profile =
-			    freerdp_settings_get_uint32(gfx->rdpcontext->settings, FreeRDP_GfxCodecAV2Profile);
-#if defined(WITH_GFX_AV2_I444)
-			capsSet->flags = caps10Flags | RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED;
-			if (profile == 0)
-				capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
-#else
-			/* the decoder (dav2d) has no AV2 4:4:4: always ask for 4:2:0 */
-			capsSet->flags = caps10Flags | RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
-			if (profile != 0)
-				WLog_Print(gfx->base.log, WLOG_DEBUG,
-				           "AV2 4:4:4 needs libavm to decode, asking for 4:2:0");
-#endif
+			if (freerdp_codec_supported(gfx->rdpcontext, FREERDP_CODEC_AV2_I444, FALSE))
+			{
+				capsSet->flags = caps10Flags | RDPGFX_CAPS_FLAG_AV1_I444_SUPPORTED;
 
-#if !defined(WITH_CAIRO) && !defined(WITH_SWSCALE)
-			capsSet->flags |= RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE;
-#endif
+				const UINT32 profile = freerdp_settings_get_uint32(gfx->rdpcontext->settings,
+				                                                   FreeRDP_GfxCodecAV2Profile);
+				if (profile == 0)
+					capsSet->flags |= RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
+			}
+			else
+			{
+				/* the decoder (dav2d) has no AV2 4:4:4: always ask for 4:2:0 */
+				capsSet->flags = caps10Flags | RDPGFX_CAPS_FLAG_AV1_I444_DISABLED;
+			}
+
+			if (!freerdp_image_scaling_supported())
+				capsSet->flags |= RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE;
 		}
 	}
 #endif
@@ -669,10 +735,79 @@ static UINT rdpgfx_recv_caps_confirm_pdu(GENERIC_CHANNEL_CALLBACK* callback, wSt
 	gfx->TotalDecodedFrames = 0;
 	gfx->ConnectionCaps = capsSet;
 	if (context)
-		context->CapsVersion = capsSet.version;
-	WLog_Print(gfx->base.log, WLOG_DEBUG,
-	           "RecvCapsConfirmPdu: version: %s [0x%08" PRIX32 "] flags: 0x%08" PRIX32 "",
-	           rdpgfx_caps_version_str(capsSet.version), capsSet.version, capsSet.flags);
+		context->ConfirmedCaps = capsSet;
+	{
+		char buffer[128] = WINPR_C_ARRAY_INIT;
+
+		WLog_Print(gfx->base.log, WLOG_DEBUG,
+		           "RecvCapsConfirmPdu: version: %s [0x%08" PRIX32 "] flags: %s",
+		           rdpgfx_caps_version_str(capsSet.version), capsSet.version,
+		           rdpgfx_caps_flags_str(capsSet.flags, buffer, sizeof(buffer)));
+	}
+	memset(gfx->allowedCodecs, TRUE, sizeof(gfx->allowedCodecs));
+
+	gfx->allowedCodecs[RDPGFX_CODECID_AVC420] = FALSE;
+	gfx->allowedCodecs[RDPGFX_CODECID_AVC444] = FALSE;
+	gfx->allowedCodecs[RDPGFX_CODECID_AVC444v2] = FALSE;
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
+	gfx->allowedCodecs[RDPGFX_CODECID_AV1] = FALSE;
+#endif
+
+	if (capsSet.version >= RDPGFX_CAPVERSION_10)
+	{
+		if ((capsSet.flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0)
+		{
+			WLog_Print(gfx->base.log, WLOG_INFO, "AVC not disabled by server");
+			gfx->allowedCodecs[RDPGFX_CODECID_AVC420] = TRUE;
+			gfx->allowedCodecs[RDPGFX_CODECID_AVC444] = TRUE;
+		}
+	}
+
+	if (capsSet.version >= RDPGFX_CAPVERSION_103)
+	{
+		if ((capsSet.flags & RDPGFX_CAPS_FLAG_AVC_DISABLED) == 0)
+			gfx->allowedCodecs[RDPGFX_CODECID_AVC444v2] = TRUE;
+	}
+
+	if (capsSet.version == RDPGFX_CAPVERSION_81)
+	{
+		if ((capsSet.flags & RDPGFX_CAPS_FLAG_AVC420_ENABLED) != 0)
+		{
+			WLog_Print(gfx->base.log, WLOG_INFO, "AVC420 enabled by server");
+			gfx->allowedCodecs[RDPGFX_CODECID_AVC420] = TRUE;
+		}
+	}
+
+#if defined(WITH_GFX_AV1)
+	if (capsSet.version == RDPGFX_CAPVERSION_FRDP_1)
+		gfx->allowedCodecs[RDPGFX_CODECID_AV1] = TRUE;
+#endif
+#if defined(WITH_GFX_AV2)
+	if (capsSet.version == RDPGFX_CAPVERSION_FRDP_2)
+		gfx->allowedCodecs[RDPGFX_CODECID_AV1] = TRUE;
+#endif
+
+#if defined(WITH_GFX_AZURE)
+	gfx->allowedCodecs[RDPGFX_CODECID_HEVC420] = FALSE;
+	gfx->allowedCodecs[RDPGFX_CODECID_HEVC444] = FALSE;
+
+	if (capsSet.version >= RDPGFX_CAPVERSION_112)
+	{
+		if ((capsSet.flags & RDPGFX_CAPS_FLAG_HEVC_ENABLE) != 0)
+		{
+			WLog_Print(gfx->base.log, WLOG_INFO, "HEVC confirmed by server");
+			gfx->allowedCodecs[RDPGFX_CODECID_HEVC420] = TRUE;
+
+			/* HEVC444 is only valid in RDPGFX_CAPVERSION_115 and needs HEVC enabled */
+			if ((capsSet.version >= RDPGFX_CAPVERSION_115) &&
+			    ((capsSet.flags & RDPGFX_CAPS_FLAG_HEVC_I444) != 0))
+			{
+				WLog_Print(gfx->base.log, WLOG_INFO, "HEVC I444 confirmed by server");
+				gfx->allowedCodecs[RDPGFX_CODECID_HEVC444] = TRUE;
+			}
+		}
+	}
+#endif
 
 	if (!context)
 		return ERROR_BAD_CONFIGURATION;
@@ -1537,6 +1672,60 @@ static UINT rdpgfx_recv_end_frame_pdu(GENERIC_CHANNEL_CALLBACK* callback, wStrea
 }
 
 /**
+ * The server restarts the graphics pipeline and asks for the capabilities again. It then confirms
+ * one, resets the graphics and creates its surfaces anew, so the ones we still hold are dropped
+ * here.
+ *
+ * @return 0 on success, otherwise a Win32 error code
+ */
+static UINT rdpgfx_recv_caps_reset_pdu(GENERIC_CHANNEL_CALLBACK* callback, wStream* s)
+{
+	WINPR_ASSERT(callback);
+	RDPGFX_PLUGIN* gfx = (RDPGFX_PLUGIN*)callback->plugin;
+	WINPR_ASSERT(gfx);
+
+	/* the PDU has no body, tolerate one */
+	if (!Stream_SafeSeek(s, Stream_GetRemainingLength(s)))
+		return ERROR_INVALID_DATA;
+
+	WLog_Print(gfx->base.log, WLOG_DEBUG, "RecvCapsResetPdu: sending the capabilities again");
+
+	free_surfaces(gfx->context, gfx->SurfaceTable);
+	const UINT error = evict_cache_slots(gfx->context, gfx->MaxCacheSlots, gfx->CacheSlots);
+	if (error)
+	{
+		// print error, but don't consider this a hard failure
+		WLog_Print(gfx->base.log, WLOG_ERROR, "evict_cache_slots failed with error %" PRIu32 "",
+		           error);
+	}
+	gfx->UnacknowledgedFrames = 0;
+	gfx->TotalDecodedFrames = 0;
+
+	return rdpgfx_send_supported_caps(callback);
+}
+
+WINPR_ATTR_NODISCARD
+static BOOL rdpgfx_codec_has_region_data_embedded(UINT16 codecId)
+{
+	switch (codecId)
+	{
+		case RDPGFX_CODECID_AVC420:
+		case RDPGFX_CODECID_AVC444:
+		case RDPGFX_CODECID_AVC444v2:
+#if defined(WITH_GFX_AZURE)
+		case RDPGFX_CODECID_HEVC420:
+		case RDPGFX_CODECID_HEVC444:
+#endif
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
+		case RDPGFX_CODECID_AV1:
+#endif
+			return TRUE;
+		default:
+			return FALSE;
+	}
+}
+
+/**
  * Function description
  *
  * @return 0 on success, otherwise a Win32 error code
@@ -1557,7 +1746,9 @@ static UINT rdpgfx_recv_wire_to_surface_1_pdu(GENERIC_CHANNEL_CALLBACK* callback
 	Stream_Read_UINT16(s, pdu.codecId);    /* codecId (2 bytes) */
 	Stream_Read_UINT8(s, pdu.pixelFormat); /* pixelFormat (1 byte) */
 
-	if ((error = rdpgfx_read_rect16(gfx->base.log, s, &(pdu.destRect)))) /* destRect (8 bytes) */
+	if ((error = rdpgfx_read_rect16(
+	         gfx->base.log, s, &(pdu.destRect),
+	         rdpgfx_codec_has_region_data_embedded(pdu.codecId)))) /* destRect (8 bytes) */
 	{
 		WLog_Print(gfx->base.log, WLOG_ERROR, "rdpgfx_read_rect16 failed with error %" PRIu32 "",
 		           error);
@@ -1643,28 +1834,25 @@ static BOOL checkSurfaceCommand(const RDPGFX_PLUGIN* gfx, const RDPGFX_SURFACE_C
 		case RDPGFX_CODECID_AVC444v2:
 		case RDPGFX_CODECID_CAPROGRESSIVE:
 		case RDPGFX_CODECID_CAPROGRESSIVE_V2:
-			return TRUE;
 #if defined(WITH_GFX_AV1) || defined(WITH_GFX_AV2)
 		case RDPGFX_CODECID_AV1:
-			/* AV1 with RDPGFX_CAPVERSION_FRDP_1, AV2 with RDPGFX_CAPVERSION_FRDP_2 */
-			switch (gfx->ConnectionCaps.version)
+#endif
+#if defined(WITH_GFX_AZURE)
+		case RDPGFX_CODECID_HEVC420:
+		case RDPGFX_CODECID_HEVC444:
+#endif
+			if (!gfx->allowedCodecs[cmd->codecId])
 			{
-#if defined(WITH_GFX_AV1)
-				case RDPGFX_CAPVERSION_FRDP_1:
-#endif
-#if defined(WITH_GFX_AV2)
-				case RDPGFX_CAPVERSION_FRDP_2:
-#endif
-					return TRUE;
-				default:
-					WLog_Print(gfx->base.log, WLOG_ERROR,
-					           "RDPGFX_SURFACE_COMMAND::codecId %" PRIu32
-					           " not supported with connection caps %s [0x%08" PRIx32 "]",
-					           cmd->codecId, rdpgfx_caps_version_str(gfx->ConnectionCaps.version),
-					           gfx->ConnectionCaps.version);
-					return FALSE;
+				char buffer[128] = WINPR_C_ARRAY_INIT;
+				WLog_Print(
+				    gfx->base.log, WLOG_ERROR,
+				    "RDPGFX_SURFACE_COMMAND::codecId %s not allowed with %s [%s]",
+				    rdpgfx_get_codec_id_string(WINPR_ASSERTING_INT_CAST(UINT16, cmd->codecId)),
+				    rdpgfx_caps_version_str(gfx->ConnectionCaps.version),
+				    rdpgfx_caps_flags_str(gfx->ConnectionCaps.flags, buffer, sizeof(buffer)));
+				return FALSE;
 			}
-#endif
+			return TRUE;
 		default:
 			WLog_Print(gfx->base.log, WLOG_ERROR,
 			           "Unknown RDPGFX_SURFACE_COMMAND::codecId %" PRIu32, cmd->codecId);
@@ -1836,7 +2024,7 @@ static UINT rdpgfx_recv_solid_fill_pdu(GENERIC_CHANNEL_CALLBACK* callback, wStre
 	{
 		RECTANGLE_16* fillRect = &(pdu.fillRects[index]);
 
-		if ((error = rdpgfx_read_rect16(gfx->base.log, s, fillRect)))
+		if ((error = rdpgfx_read_rect16(gfx->base.log, s, fillRect, FALSE)))
 		{
 			WLog_Print(gfx->base.log, WLOG_ERROR,
 			           "rdpgfx_read_rect16 failed with error %" PRIu32 "!", error);
@@ -1881,7 +2069,8 @@ static UINT rdpgfx_recv_surface_to_surface_pdu(GENERIC_CHANNEL_CALLBACK* callbac
 	Stream_Read_UINT16(s, pdu.surfaceIdSrc);  /* surfaceIdSrc (2 bytes) */
 	Stream_Read_UINT16(s, pdu.surfaceIdDest); /* surfaceIdDest (2 bytes) */
 
-	if ((error = rdpgfx_read_rect16(gfx->base.log, s, &(pdu.rectSrc)))) /* rectSrc (8 bytes ) */
+	if ((error =
+	         rdpgfx_read_rect16(gfx->base.log, s, &(pdu.rectSrc), FALSE))) /* rectSrc (8 bytes ) */
 	{
 		WLog_Print(gfx->base.log, WLOG_ERROR, "rdpgfx_read_rect16 failed with error %" PRIu32 "!",
 		           error);
@@ -1955,7 +2144,7 @@ static UINT rdpgfx_recv_surface_to_cache_pdu(GENERIC_CHANNEL_CALLBACK* callback,
 	Stream_Read_UINT64(s, pdu.cacheKey);  /* cacheKey (8 bytes) */
 	Stream_Read_UINT16(s, pdu.cacheSlot); /* cacheSlot (2 bytes) */
 
-	UINT error = rdpgfx_read_rect16(gfx->base.log, s, &(pdu.rectSrc));
+	UINT error = rdpgfx_read_rect16(gfx->base.log, s, &(pdu.rectSrc), FALSE);
 	if (error != CHANNEL_RC_OK) /* rectSrc (8 bytes ) */
 	{
 		WLog_Print(gfx->base.log, WLOG_ERROR, "rdpgfx_read_rect16 failed with error %" PRIu32 "!",
@@ -2476,6 +2665,22 @@ static UINT rdpgfx_recv_pdu(GENERIC_CHANNEL_CALLBACK* callback, wStream* data)
 			if (!Stream_SafeSeek(s, packetlen))
 				error = ERROR_INVALID_DATA;
 			break;
+
+		case RDPGFX_CMDID_UNUSED_0014:
+			/* servers send diagnostic information with this command, it carries no graphics */
+			WLog_Print(gfx->base.log, WLOG_DEBUG,
+			           "Diagnostic information from the server, skipping %" PRIu32 " bytes",
+			           header.pduLength);
+			if (!Stream_SafeSeek(s, packetlen))
+				error = ERROR_INVALID_DATA;
+			break;
+
+		case RDPGFX_CMDID_CAPSRESET:
+			if ((error = rdpgfx_recv_caps_reset_pdu(callback, s)))
+				WLog_Print(gfx->base.log, WLOG_ERROR,
+				           "rdpgfx_recv_caps_reset_pdu failed with error %" PRIu32 "!", error);
+			break;
+
 		default:
 			error = CHANNEL_RC_BAD_PROC;
 			break;

@@ -238,14 +238,33 @@ static void sdl_term_handler([[maybe_unused]] int signum, [[maybe_unused]] const
 					case SDL_EVENT_USER_UPDATE:
 					{
 						std::vector<SDL_Rect> rectangles;
+						std::vector<SDL_Rect> cur;
 						do
 						{
-							rectangles = sdl->pop();
-							if (!sdl->drawToWindows(rectangles))
-								throw ErrorMsg{ -1, windowEvent.type, "sdl->drawToWindows" };
-						} while (!rectangles.empty());
+							cur = sdl->pop();
+							rectangles.insert(rectangles.end(), cur.begin(), cur.end());
+						} while (!cur.empty());
+
+						if (!sdl->drawToWindows(rectangles))
+							throw ErrorMsg{ -1, windowEvent.type, "sdl->drawToWindows" };
+
+						/* geometry updates come with the session updates, not with the
+						 * renderers' frames */
+						if (sdl->hasRenderers() && !sdl->presentRenderers())
+							throw ErrorMsg{ -1, windowEvent.type, "sdl->presentRenderers" };
 					}
 					break;
+					case SDL_EVENT_USER_WINDOW_INFO:
+						sdl->flushWindowInfo();
+						break;
+					case SDL_EVENT_USER_RENDERER:
+						if (!sdl->presentRenderers())
+							throw ErrorMsg{ -1, windowEvent.type, "sdl->presentRenderers" };
+						break;
+					case SDL_EVENT_USER_OVERLAY:
+						if (!sdl->updateOverlay())
+							throw ErrorMsg{ -1, windowEvent.type, "sdl->updateOverlay" };
+						break;
 					case SDL_EVENT_USER_CREATE_WINDOWS:
 					{
 						auto ctx = static_cast<SdlContext*>(windowEvent.user.data1);

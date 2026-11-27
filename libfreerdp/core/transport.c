@@ -346,7 +346,7 @@ static BOOL transport_default_connect_tls(rdpTransport* transport)
 
 	tls->hostname = settings->ServerHostname;
 	tls->serverName = settings->UserSpecifiedServerName;
-	tls->port = MIN(UINT16_MAX, settings->ServerPort);
+	tls->port = WINPR_ASSERTING_INT_CAST(UINT16, MIN(UINT16_MAX, settings->ServerPort));
 
 	if (tls->port == 0)
 		tls->port = 3389;
@@ -1263,7 +1263,26 @@ static int transport_default_write(rdpTransport* transport, wStream* s)
 					goto out_cleanup;
 				}
 
-				if (BIO_wait_write(transport->frontBio, 100) < 0)
+				/* blocking must not outlive the connection: the peer may never let us continue */
+				if (freerdp_shall_disconnect_context(context))
+				{
+					status = -1;
+					goto out_cleanup;
+				}
+
+				/* Wait for what the BIO asked for: a TLS BIO that has to read first (e.g. a
+				 * renegotiation) only makes progress once the peer has sent something, and
+				 * the socket stays writable all that time. */
+				if (BIO_should_read(transport->frontBio) && !BIO_should_write(transport->frontBio))
+				{
+					if (BIO_wait_read(transport->frontBio, 100) < 0)
+					{
+						WLog_ERR_BIO(transport, "BIO_wait_read", transport->frontBio);
+						status = -1;
+						goto out_cleanup;
+					}
+				}
+				else if (BIO_wait_write(transport->frontBio, 100) < 0)
 				{
 					WLog_ERR_BIO(transport, "BIO_wait_write", transport->frontBio);
 					status = -1;
@@ -1278,6 +1297,12 @@ static int transport_default_write(rdpTransport* transport, wStream* s)
 			{
 				while (BIO_write_blocked(transport->frontBio))
 				{
+					if (freerdp_shall_disconnect_context(context))
+					{
+						status = -1;
+						goto out_cleanup;
+					}
+
 					if (BIO_wait_write(transport->frontBio, 100) < 0)
 					{
 						WLog_Print(transport->log, WLOG_ERROR, "error when selecting for write");
@@ -1314,6 +1339,11 @@ out_cleanup:
 		/* A write error indicates that the peer has dropped the connection */
 		transport->layer = TRANSPORT_LAYER_CLOSED;
 		freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
+		/* Wake the thread that reads: transport_check_fds() then reports the closed layer and
+		 * the client can reconnect. A socket that fails writing does not always wake a reader:
+		 * a WebSocket closed by the client stays CLOSING, without a close event, until the
+		 * browser gives up its closing handshake (60 s in Chromium). */
+		(void)SetEvent(transport->rereadEvent);
 	}
 
 	LeaveCriticalSection(&(transport->WriteLock));
@@ -1365,6 +1395,34 @@ BOOL transport_get_peer_address(rdpTransport* transport, struct sockaddr_storage
 	if (getpeername(sockfd, (struct sockaddr*)address, &len) != 0)
 		return FALSE;
 	*length = len;
+	return TRUE;
+}
+
+BOOL transport_get_local_address(rdpTransport* transport, struct sockaddr_storage* address,
+                                 size_t* length)
+{
+	WINPR_ASSERT(transport);
+	WINPR_ASSERT(address);
+	WINPR_ASSERT(length);
+
+	if (transport->GatewayEnabled)
+		return FALSE;
+
+	int sockfd = -1;
+	if (transport->frontBio)
+		(void)BIO_get_fd(transport->frontBio, &sockfd);
+	if ((sockfd < 0) && transport->tls && transport->tls->underlying)
+		(void)BIO_get_fd(transport->tls->underlying, &sockfd);
+	if (sockfd < 0)
+	{
+		WLog_Print(transport->log, WLOG_DEBUG, "could not find a socket for the local address");
+		return FALSE;
+	}
+
+	socklen_t len = WINPR_ASSERTING_INT_CAST(socklen_t, sizeof(*address));
+	if (getsockname(sockfd, (struct sockaddr*)address, &len) != 0)
+		return FALSE;
+	*length = WINPR_ASSERTING_INT_CAST(size_t, len);
 	return TRUE;
 }
 
@@ -1519,6 +1577,9 @@ int transport_check_fds(rdpTransport* transport)
 	{
 		WLog_Print(transport->log, WLOG_DEBUG, "transport_check_fds: transport layer closed");
 		freerdp_set_last_error_if_not(context, FREERDP_ERROR_CONNECT_TRANSPORT_FAILED);
+		/* set by a failed write; the next connection must not find it set */
+		transport->haveMoreBytesToRead = FALSE;
+		(void)ResetEvent(transport->rereadEvent);
 		return -1;
 	}
 
@@ -2222,6 +2283,10 @@ static long transport_layer_bio_ctrl(BIO* bio, int cmd, long arg1, void* arg2)
 
 		case BIO_C_GET_SOCKET:
 		case BIO_C_SET_SOCKET:
+			status = -1;
+			break;
+
+		case BIO_CTRL_EOF:
 			status = -1;
 			break;
 

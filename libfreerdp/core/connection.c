@@ -654,10 +654,12 @@ static BOOL rdp_client_redirect_try_netbios(rdpSettings* settings)
 	return FALSE;
 }
 
-BOOL rdp_client_redirect(rdpRdp* rdp)
+WINPR_ATTR_NODISCARD
+static BOOL rdp_client_redirect_int(rdpRdp* rdp)
 {
+	WINPR_ASSERT(rdp);
+
 	BOOL status = 0;
-	rdpSettings* settings = nullptr;
 
 	if (!rdp_client_disconnect_and_clear(rdp))
 		return FALSE;
@@ -672,7 +674,7 @@ BOOL rdp_client_redirect(rdpRdp* rdp)
 
 	WINPR_ASSERT(rdp);
 
-	settings = rdp->settings;
+	rdpSettings* settings = rdp->settings;
 	WINPR_ASSERT(settings);
 
 	if ((settings->RedirectionFlags & LB_LOAD_BALANCE_INFO) == 0)
@@ -733,6 +735,21 @@ BOOL rdp_client_redirect(rdpRdp* rdp)
 		status = rdp_client_reconnect_channels(rdp, TRUE);
 
 	return status;
+}
+
+BOOL rdp_client_redirect(rdpRdp* rdp)
+{
+	WINPR_ASSERT(rdp);
+
+	if (rdp->is_redirecting)
+	{
+		WLog_Print(rdp->log, WLOG_ERROR, "recursive redirection detected, aborting");
+		return FALSE;
+	}
+	rdp->is_redirecting = TRUE;
+	const BOOL rc = rdp_client_redirect_int(rdp);
+	rdp->is_redirecting = FALSE;
+	return rc;
 }
 
 /* A redirection that carried a one-time RDSTLS token (LB_PASSWORD_IS_PK_ENCRYPTED) cannot be
@@ -2167,8 +2184,14 @@ BOOL rdp_is_active_state(const rdpRdp* rdp)
 	const CONNECTION_STATE state = rdp_get_state(rdp);
 	if (freerdp_settings_get_bool(rdp->context->settings, FreeRDP_ServerMode))
 		return rdp_is_active_peer_state(state);
-	else
-		return rdp_is_active_client_state(state);
+
+	if (!rdp_is_active_client_state(state))
+		return FALSE;
+
+	/* A failed write closes the transport before the thread that reads notices and the reconnect
+	 * moves the state: from then on the session is no longer active. The state comes first: a
+	 * disconnect leaves the active state before rdp_reset() frees the transport. */
+	return !rdp->transport || (transport_get_layer(rdp->transport) != TRANSPORT_LAYER_CLOSED);
 }
 
 BOOL rdp_server_transition_to_state(rdpRdp* rdp, CONNECTION_STATE state)
@@ -2283,6 +2306,23 @@ const char* rdp_state_string(CONNECTION_STATE state)
 		default:
 			return "UNKNOWN";
 	}
+}
+
+const char* rdp_transport_type_string(RDP_TRANSPORT_TYPE type)
+{
+#define EVCASE(x) \
+	case x:       \
+		return #x
+	switch (type)
+	{
+		EVCASE(RDP_TRANSPORT_TCP);
+		EVCASE(RDP_TRANSPORT_UDP_R);
+		EVCASE(RDP_TRANSPORT_UDP_L);
+		default:
+			return "RDP_TRANSPORT_UNKNOWN";
+	}
+
+#undef EVCASE
 }
 
 CONNECTION_STATE rdp_get_state(const rdpRdp* rdp)

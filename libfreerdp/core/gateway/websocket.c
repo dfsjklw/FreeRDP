@@ -279,6 +279,7 @@ static int websocket_read_wstream(BIO* bio, websocket_context* encodingContext)
 	if (!Stream_SafeSeek(s, (size_t)status))
 		return -1;
 
+	Stream_SealLength(s);
 	return status;
 }
 
@@ -465,6 +466,8 @@ int websocket_context_read(websocket_context* encodingContext, BIO* bio, BYTE* p
 				{
 					WLog_ERR(TAG, "received excessive payload size %" PRIuz ", aborting",
 					         encodingContext->payloadLength);
+					/* fatal, callers must not take a stale retry flag for a blocked read */
+					BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY);
 					return -1;
 				}
 				encodingContext->state =
@@ -475,6 +478,8 @@ int websocket_context_read(websocket_context* encodingContext, BIO* bio, BYTE* p
 			{
 				WLog_WARN(
 				    TAG, "Websocket Server sends data with masking key. This is against RFC 6455.");
+				/* fatal, callers must not take a stale retry flag for a blocked read */
+				BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY);
 				return -1;
 			}
 			case WebSocketStatePayload:

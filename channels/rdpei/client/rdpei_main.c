@@ -168,6 +168,25 @@ static UINT rdpei_add_frame(RdpeiClientContext* context)
 	RDPEI_PLUGIN* rdpei = (RDPEI_PLUGIN*)context->handle;
 	frame.contacts = contacts;
 
+	BOOL hasUpdate = FALSE;
+	for (UINT16 i = 0; i < rdpei->maxTouchContacts; i++)
+	{
+		const RDPINPUT_CONTACT_POINT* contactPoint = &rdpei->contactPoints[i];
+		if (contactPoint->dirty ||
+		    (contactPoint->active && (contactPoint->data.contactFlags & RDPINPUT_CONTACT_FLAG_DOWN)))
+		{
+			hasUpdate = TRUE;
+			break;
+		}
+	}
+
+	/* Do not send empty or unchanged periodic frames: flooding the server with identical
+	 * UPDATE frames breaks press-and-hold vs. tap detection (a long press is followed by a
+	 * phantom click on release). Once any contact does change, include every active contact
+	 * in the outgoing frame as required by MS-RDPEI. */
+	if (!hasUpdate)
+		return CHANNEL_RC_OK;
+
 	for (UINT16 i = 0; i < rdpei->maxTouchContacts; i++)
 	{
 		RDPINPUT_CONTACT_POINT* contactPoint = &rdpei->contactPoints[i];
@@ -181,23 +200,15 @@ static UINT rdpei_add_frame(RdpeiClientContext* context)
 		}
 		else if (contactPoint->active)
 		{
-			/* A contact that is still active but did not change anything must not be
-			 * reported again: only the first frame of a contact may carry DOWN, every
-			 * following frame has to use UPDATE. Report the contact once for that
-			 * rewrite, then stay silent until it actually changes again.
-			 *
-			 * Reporting unchanged contacts on every 20ms poll tick floods the server
-			 * with identical UPDATE frames, which breaks its press-and-hold vs. tap
-			 * detection (a long press is followed by a phantom click on release). */
 			if (contact->contactFlags & RDPINPUT_CONTACT_FLAG_DOWN)
 			{
 				contact->contactFlags = RDPINPUT_CONTACT_FLAG_UPDATE |
 				                        RDPINPUT_CONTACT_FLAG_INRANGE |
 				                        RDPINPUT_CONTACT_FLAG_INCONTACT;
-
-				contacts[frame.contactCount] = *contact;
-				frame.contactCount++;
 			}
+
+			contacts[frame.contactCount] = *contact;
+			frame.contactCount++;
 		}
 		if (contact->contactFlags & RDPINPUT_CONTACT_FLAG_UP)
 		{
@@ -412,6 +423,21 @@ static UINT rdpei_add_pen_frame(RdpeiClientContext* context)
 	RDPEI_PLUGIN* rdpei = (RDPEI_PLUGIN*)context->handle;
 
 	penFrame.contacts = penContacts;
+
+	BOOL hasUpdate = FALSE;
+	for (UINT16 i = 0; i < rdpei->maxPenContacts; i++)
+	{
+		const RDPINPUT_PEN_CONTACT_POINT* contact = &(rdpei->penContactPoints[i]);
+		if (contact->dirty ||
+		    (contact->active && (contact->data.contactFlags & RDPINPUT_CONTACT_FLAG_DOWN)))
+		{
+			hasUpdate = TRUE;
+			break;
+		}
+	}
+
+	if (!hasUpdate)
+		return CHANNEL_RC_OK;
 
 	for (UINT16 i = 0; i < rdpei->maxPenContacts; i++)
 	{

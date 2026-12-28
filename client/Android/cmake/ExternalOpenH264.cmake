@@ -25,8 +25,9 @@ ExternalProject_Add(
   GIT_SHALLOW TRUE
   # The git update step of this project never writes its stamp file, which keeps openh264 - and
   # every project depending on it (ffmpeg, freerdp) - dirty on each build, so the complete external
-  # tree was rebuilt even when nothing changed. The tag is pinned, so no fetch is needed: make the
-  # step a plain no-op so its stamp is created like it is for the other external projects.
+  # tree was rebuilt even when nothing changed. OPENH264_TAG is pinned in DepVersions.cmake, so
+  # make the update step a no-op to write its stamp like the other external projects do. Changing
+  # OPENH264_TAG requires removing external/openh264 (or performing a clean build).
   UPDATE_COMMAND ""
   LIST_SEPARATOR |
   PATCH_COMMAND git apply --3way ${CMAKE_CURRENT_LIST_DIR}/0001-riscv64-support.patch

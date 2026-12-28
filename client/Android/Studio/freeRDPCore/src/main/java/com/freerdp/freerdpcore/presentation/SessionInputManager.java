@@ -680,6 +680,10 @@ public class SessionInputManager
 
 		@Override public boolean onScale(ScaleGestureDetector detector)
 		{
+			final float oldScale = sessionView.getDisplayedScale();
+			final float oldOffsetX = sessionView.getDisplayOffsetX();
+			final float oldOffsetY = sessionView.getDisplayOffsetY();
+
 			// calc scale factor
 			scaleFactor *= detector.getScaleFactor();
 			scaleFactor = Math.max(SessionView.MIN_SCALE_FACTOR,
@@ -688,21 +692,16 @@ public class SessionInputManager
 
 			if (!sessionView.isAtMinZoom() && !sessionView.isAtMaxZoom())
 			{
-				// transform scroll origin to the new zoom space
-				float transOriginX = scrollView.getScrollX() * detector.getScaleFactor();
-				float transOriginY = scrollView.getScrollY() * detector.getScaleFactor();
-
-				// transform center point to the zoomed space
-				float transCenterX =
-				    (scrollView.getScrollX() + detector.getFocusX()) * detector.getScaleFactor();
-				float transCenterY =
-				    (scrollView.getScrollY() + detector.getFocusY()) * detector.getScaleFactor();
-
-				// scroll by the difference between the distance of the
-				// transformed center/origin point and their old distance
-				// (focusX/Y)
-				scrollView.scrollBy((int)((transCenterX - transOriginX) - detector.getFocusX()),
-				                    (int)((transCenterY - transOriginY) - detector.getFocusY()));
+				final float newScale = sessionView.getDisplayedScale();
+				final float newOffsetX = sessionView.getExpectedDisplayOffsetX();
+				final float newOffsetY = sessionView.getExpectedDisplayOffsetY();
+				final int dx = ViewportTransform.computeZoomScrollDelta(
+				    scrollView.getScrollX(), detector.getFocusX(), oldScale, oldOffsetX, newScale,
+				    newOffsetX);
+				final int dy = ViewportTransform.computeZoomScrollDelta(
+				    scrollView.getScrollY(), detector.getFocusY(), oldScale, oldOffsetY, newScale,
+				    newOffsetY);
+				scrollView.scrollBy(dx, dy);
 			}
 
 			return true;

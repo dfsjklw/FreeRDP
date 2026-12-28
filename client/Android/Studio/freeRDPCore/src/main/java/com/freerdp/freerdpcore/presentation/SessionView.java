@@ -310,8 +310,11 @@ public class SessionView extends View
 
 	public void setTouchPointerPadding(int width, int height)
 	{
+		if ((touchPointerPaddingWidth == width) && (touchPointerPaddingHeight == height))
+			return;
 		touchPointerPaddingWidth = width;
 		touchPointerPaddingHeight = height;
+		updateFitScale();
 		requestLayout();
 	}
 
@@ -336,6 +339,11 @@ public class SessionView extends View
 		viewportWidth = width;
 		viewportHeight = height;
 		updateFitScale();
+	}
+
+	public boolean hasViewport()
+	{
+		return (viewportWidth > 0) && (viewportHeight > 0);
 	}
 
 	// Turns scaling to fit the screen on or off (application setting, default on).
@@ -387,7 +395,7 @@ public class SessionView extends View
 		final float available = getWidth() - touchPointerPaddingWidth;
 		if (drawn >= available)
 			return 0.0f;
-		return touchPointerPaddingWidth + (available - drawn) / 2.0f;
+		return (available - drawn) / 2.0f;
 	}
 
 	private float contentOffsetY()
@@ -396,7 +404,7 @@ public class SessionView extends View
 		final float available = getHeight() - touchPointerPaddingHeight;
 		if (drawn >= available)
 			return 0.0f;
-		return touchPointerPaddingHeight + (available - drawn) / 2.0f;
+		return (available - drawn) / 2.0f;
 	}
 
 	// view point = session point * scale + offset; touches have to undo that transformation.
@@ -481,9 +489,9 @@ public class SessionView extends View
 		super.onDraw(canvas);
 
 		updateScaleMatrices();
+		canvas.drawColor(Color.BLACK);
 		canvas.save();
 		canvas.concat(scaleMatrix);
-		canvas.drawColor(Color.BLACK);
 		if (!railMode && surface != null)
 		{
 			surface.draw(canvas);

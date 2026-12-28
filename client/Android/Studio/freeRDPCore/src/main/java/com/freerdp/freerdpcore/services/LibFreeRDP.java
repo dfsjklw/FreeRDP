@@ -938,6 +938,16 @@ public class LibFreeRDP
 			uiEventListener.OnPointerSetDefault();
 	}
 
+	private static void OnRdpeiChannelChanged(long inst, boolean available)
+	{
+		SessionState s = GlobalApp.getSession(inst);
+		if (s == null)
+			return;
+		UIEventListener uiEventListener = s.getUIEventListener();
+		if (uiEventListener != null)
+			uiEventListener.OnRdpeiChannelChanged(available);
+	}
+
 	private static void OnRailWindowUpdate(long inst, long windowId, int width, int height,
 	                                       int[] pixels)
 	{
@@ -1053,6 +1063,8 @@ public class LibFreeRDP
 		void OnPointerSetNull();
 
 		void OnPointerSetDefault();
+
+		void OnRdpeiChannelChanged(boolean available);
 
 		void OnRailWindowUpdate(long windowId, int width, int height, int[] pixels);
 

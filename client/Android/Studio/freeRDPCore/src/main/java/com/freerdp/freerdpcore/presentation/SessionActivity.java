@@ -1312,6 +1312,14 @@ public class SessionActivity extends AppCompatActivity
 		sessionView.setDefaultCursor();
 	}
 
+	@Override public void OnRdpeiChannelChanged(boolean available)
+	{
+		uiHandler.post(() -> {
+			if (inputManager != null)
+				inputManager.onRdpeiChannelChanged(available);
+		});
+	}
+
 	@Override public void OnRailWindowUpdate(long windowId, int width, int height, int[] pixels)
 	{
 		railManager.onWindowUpdate(windowId, width, height, pixels);

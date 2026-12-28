@@ -108,7 +108,10 @@ static void android_OnChannelConnectedEventHandler(void* context,
 	else if (strcmp(e->name, RDPEI_DVC_CHANNEL_NAME) == 0)
 	{
 		freerdp_client_OnChannelConnectedEventHandler(context, e);
-		InterlockedExchange(&afc->rdpei_ready, (afc->common.rdpei != nullptr) ? 1 : 0);
+		const BOOL available = (afc->common.rdpei != nullptr);
+		InterlockedExchange(&afc->rdpei_ready, available ? 1 : 0);
+		freerdp_callback("OnRdpeiChannelChanged", "(JZ)V", (jlong)afc->common.context.instance,
+		                 available ? JNI_TRUE : JNI_FALSE);
 	}
 	else
 		freerdp_client_OnChannelConnectedEventHandler(context, e);
@@ -145,6 +148,8 @@ static void android_OnChannelDisconnectedEventHandler(void* context,
 	{
 		InterlockedExchange(&afc->rdpei_ready, 0);
 		freerdp_client_OnChannelDisconnectedEventHandler(context, e);
+		freerdp_callback("OnRdpeiChannelChanged", "(JZ)V", (jlong)afc->common.context.instance,
+		                 JNI_FALSE);
 	}
 	else
 		freerdp_client_OnChannelDisconnectedEventHandler(context, e);

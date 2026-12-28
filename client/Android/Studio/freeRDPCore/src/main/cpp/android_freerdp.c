@@ -105,6 +105,11 @@ static void android_OnChannelConnectedEventHandler(void* context,
 		if (gfx)
 			gfx->UpdateWindowFromSurface = android_UpdateWindowFromSurface;
 	}
+	else if (strcmp(e->name, RDPEI_DVC_CHANNEL_NAME) == 0)
+	{
+		freerdp_client_OnChannelConnectedEventHandler(context, e);
+		InterlockedExchange(&afc->rdpei_ready, (afc->common.rdpei != nullptr) ? 1 : 0);
+	}
 	else
 		freerdp_client_OnChannelConnectedEventHandler(context, e);
 }
@@ -135,6 +140,11 @@ static void android_OnChannelDisconnectedEventHandler(void* context,
 	else if (strcmp(e->name, RAIL_SVC_CHANNEL_NAME) == 0)
 	{
 		android_rail_uninit(afc, (RailClientContext*)e->pInterface);
+	}
+	else if (strcmp(e->name, RDPEI_DVC_CHANNEL_NAME) == 0)
+	{
+		InterlockedExchange(&afc->rdpei_ready, 0);
+		freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 	}
 	else
 		freerdp_client_OnChannelDisconnectedEventHandler(context, e);
@@ -1267,10 +1277,10 @@ Java_com_freerdp_freerdpcore_services_LibFreeRDP_freerdp_1is_1native_1touch_1sup
 	if (!inst || !inst->context)
 		return JNI_FALSE;
 
-	const androidContext* afc = (const androidContext*)inst->context;
-	/* The RDPEI channel context is only set once the dynamic virtual channel
-	 * has been negotiated with the remote, i.e. the remote supports MS-RDPEI. */
-	return (afc->common.rdpei != nullptr) ? JNI_TRUE : JNI_FALSE;
+	androidContext* afc = (androidContext*)inst->context;
+	/* The RDPEI ready flag is updated atomically from the channel connect/disconnect
+	 * callbacks so the UI thread can poll without racing against the RDP/DVC thread. */
+	return (InterlockedCompareExchange(&afc->rdpei_ready, 0, 0) != 0) ? JNI_TRUE : JNI_FALSE;
 }
 
 /*

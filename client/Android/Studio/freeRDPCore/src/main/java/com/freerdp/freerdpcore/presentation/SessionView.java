@@ -172,7 +172,28 @@ public class SessionView extends View
 	// While enabled every touch contact is forwarded as-is, mouse gesture handling is bypassed.
 	public void setNativeTouchEnabled(boolean enabled)
 	{
+		if (nativeTouchEnabled == enabled)
+			return;
 		nativeTouchEnabled = enabled;
+		updateSystemGestureExclusion();
+	}
+
+	// Ask the system to keep its own gestures (three finger swipe, back swipe, ...) away from
+	// the session surface only while native touch forwarding is active.
+	private void updateSystemGestureExclusion()
+	{
+		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+		{
+			if (nativeTouchEnabled && getWidth() > 0 && getHeight() > 0)
+			{
+				setSystemGestureExclusionRects(
+				    Collections.singletonList(new Rect(0, 0, getWidth(), getHeight())));
+			}
+			else
+			{
+				setSystemGestureExclusionRects(Collections.emptyList());
+			}
+		}
 	}
 
 	public boolean isNativeTouchEnabled()
@@ -446,20 +467,13 @@ public class SessionView extends View
 		this.setMeasuredDimension(measuredWidth, measuredHeight);
 	}
 
-	// Ask the system to keep its own gestures (three finger swipe, back swipe, ...) away from
-	// the session surface, otherwise they win over the touch contacts we forward.
 	@Override protected void onLayout(boolean changed, int left, int top, int right, int bottom)
 	{
 		super.onLayout(changed, left, top, right, bottom);
 
 		// the view size is known now, so the picture can be centred in it
 		updateScaleMatrices();
-
-		if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-		{
-			setSystemGestureExclusionRects(
-			    Collections.singletonList(new Rect(0, 0, getWidth(), getHeight())));
-		}
+		updateSystemGestureExclusion();
 	}
 
 	@Override public void onDraw(@NonNull Canvas canvas)
@@ -560,6 +574,11 @@ public class SessionView extends View
 				break;
 
 			case MotionEvent.ACTION_UP:
+				sendNativeTouch(LibFreeRDP.TOUCH_FLAG_UP, event, index);
+				if (getParent() != null)
+					getParent().requestDisallowInterceptTouchEvent(false);
+				break;
+
 			case MotionEvent.ACTION_POINTER_UP:
 				sendNativeTouch(LibFreeRDP.TOUCH_FLAG_UP, event, index);
 				break;
@@ -581,6 +600,8 @@ public class SessionView extends View
 	// Maps a single contact into session coordinates and hands it to the listener.
 	private void sendNativeTouch(int flags, MotionEvent event, int index)
 	{
+		if ((width <= 0) || (height <= 0))
+			return;
 		updateScaleMatrices();
 		final float[] coordinates = { event.getX(index), event.getY(index) };
 		invScaleMatrix.mapPoints(coordinates);
@@ -588,12 +609,12 @@ public class SessionView extends View
 		int y = (int)coordinates[1];
 		if (x < 0)
 			x = 0;
-		else if (x > width)
-			x = width;
+		else if (x >= width)
+			x = width - 1;
 		if (y < 0)
 			y = 0;
-		else if (y > height)
-			y = height;
+		else if (y >= height)
+			y = height - 1;
 
 		// FreeRDP reserves contact id 0 for "no contact", so shift the Android pointer id
 		nativeTouchListener.onNativeTouch(flags, event.getPointerId(index) + 1,

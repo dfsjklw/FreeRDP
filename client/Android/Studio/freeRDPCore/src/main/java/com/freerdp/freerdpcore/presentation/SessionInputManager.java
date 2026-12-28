@@ -42,6 +42,7 @@ public class SessionInputManager
 
 	private static final int MSG_SEND_MOVE_EVENT = 1;
 	private static final int MSG_SCROLLING_REQUESTED = 2;
+	private static final int MSG_RECHECK_NATIVE_TOUCH = 3;
 	// MS-RDPEI is negotiated as a dynamic virtual channel that the *remote* opens at its own
 	// pace (measured ~2.5-3.5 s after the session was bound against a Windows 11 host), so the
 	// client polls for it instead of rechecking once after a fixed delay.
@@ -95,6 +96,7 @@ public class SessionInputManager
 		this.bitmap = surface;
 		this.lastMoveSentTime = 0;
 		keyboardMapper.reset(this);
+		handler.removeMessages(MSG_RECHECK_NATIVE_TOUCH);
 		nativeTouchRechecks = 0;
 		updateNativeTouchMode();
 	}
@@ -208,10 +210,16 @@ public class SessionInputManager
 		scrollView.requestApplyInsets();
 	}
 
-	// Cancels any pending delayed-move events; called on connection failure / disconnect.
+	// Cancels any pending delayed events and detaches the native instance; called on
+	// connection failure / disconnect / destroy.
 	public void cancelPendingEvents()
 	{
 		handler.removeMessages(MSG_SEND_MOVE_EVENT);
+		handler.removeMessages(MSG_SCROLLING_REQUESTED);
+		handler.removeMessages(MSG_RECHECK_NATIVE_TOUCH);
+		this.instance = 0;
+		this.nativeTouchRechecks = 0;
+		sessionView.setNativeTouchEnabled(false);
 	}
 
 	// Forwards a physical-mouse scroll event (e.g. external mouse wheel) into the session.
@@ -309,7 +317,8 @@ public class SessionInputManager
 		if (wanted && !enabled && (nativeTouchRechecks < NATIVE_TOUCH_MAX_RECHECKS))
 		{
 			nativeTouchRechecks++;
-			handler.postDelayed(this::updateNativeTouchMode, NATIVE_TOUCH_RECHECK_DELAY_MS);
+			handler.sendEmptyMessageDelayed(MSG_RECHECK_NATIVE_TOUCH,
+			                                NATIVE_TOUCH_RECHECK_DELAY_MS);
 		}
 	}
 
@@ -445,8 +454,6 @@ public class SessionInputManager
 				scaledPressure = 1024;
 		}
 
-		Log.v(TAG, "native touch: flags=" + touchFlags + " id=" + contactId + " (" + x + ", " + y +
-		               ") pressure=" + scaledPressure);
 		LibFreeRDP.sendTouchEvent(instance, touchFlags, contactId, scaledPressure, x, y);
 	}
 
@@ -665,6 +672,10 @@ public class SessionInputManager
 						handler.sendEmptyMessageDelayed(MSG_SCROLLING_REQUESTED, SCROLLING_TIMEOUT);
 					break;
 				}
+
+				case MSG_RECHECK_NATIVE_TOUCH:
+					updateNativeTouchMode();
+					break;
 			}
 		}
 	}

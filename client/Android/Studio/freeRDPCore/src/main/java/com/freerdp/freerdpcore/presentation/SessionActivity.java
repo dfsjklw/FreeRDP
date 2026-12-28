@@ -413,8 +413,10 @@ public class SessionActivity extends AppCompatActivity
 		super.onDestroy();
 		Log.v(TAG, "Session.onDestroy");
 
-		// Cancel running disconnect timers.
+		// Cancel running disconnect timers and pending input / RDPEI poll messages.
 		GlobalApp.cancelDisconnectTimer();
+		if (inputManager != null)
+			inputManager.cancelPendingEvents();
 
 		// Disconnect only this activity's session.
 		if (session != null)

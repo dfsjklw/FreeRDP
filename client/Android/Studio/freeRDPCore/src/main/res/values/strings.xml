@@ -309,7 +309,7 @@
     <string name="settings_experimental_camera_summary">Share a local camera with the remote session. Experimental, may be unstable.</string>
     <string name="experimental_feature_camera">Camera redirection</string>
     <string name="settings_experimental_native_touch">Native touch input</string>
-    <string name="settings_experimental_native_touch_summary">Send real multi-touch contacts (MS-RDPEI) to the remote desktop instead of emulating mouse gestures. Only takes effect if the remote supports touch input; gestures are unavailable in this mode. Experimental, may be unstable.</string>
+    <string name="settings_experimental_native_touch_summary">Send real multi-touch contacts (MS-RDPEI) to the remote desktop instead of emulating mouse gestures. Only takes effect if the remote supports touch input; gestures are unavailable in this mode. On tablets, enable Game Mode or a similar option to prevent system gestures from intercepting multi-finger input. Experimental, may be unstable.</string>
     <string name="dlg_title_experimental_feature">Experimental feature</string>
     <string name="dlg_msg_experimental_feature">%1$s is experimental. Enable it in the Experimental settings to use it.</string>
     <string name="preference_key_experimental_remoteapp" translatable="false">experimental.remoteapp</string>

@@ -560,9 +560,7 @@ public class ApplicationSettingsActivity
 	// instead of being translated into mouse gestures.
 	public static boolean getNativeTouch(Context context)
 	{
-		SharedPreferences preferences = get(context);
-		return preferences.getBoolean(context.getString(R.string.preference_key_ui_native_touch),
-		                              false);
+		return isExperimentalEnabled(context, "native_touch");
 	}
 
 	// True when the in-session performance overlay (RTT / throughput / frame rate) is shown.

@@ -249,8 +249,6 @@
     <string name="settings_ui_swap_mouse_buttons">Swap Mouse Buttons</string>
     <string name="settings_ui_invert_scrolling">Invert Scrolling</string>
     <string name="settings_ui_auto_scroll_touchpointer">Touch Pointer Auto Scroll</string>
-    <string name="settings_ui_native_touch">Native touch input</string>
-    <string name="settings_ui_native_touch_summary">Send real multi-touch contacts (MS-RDPEI) to the remote desktop instead of emulating mouse gestures. Only takes effect if the remote supports touch input; gestures are unavailable in this mode.</string>
     <string name="settings_ui_network_stats">Network performance overlay</string>
     <string name="settings_ui_network_stats_summary">Show round trip time, throughput and the frame rate of the remote session in a corner of the screen.</string>
     <string name="settings_ui_scale_to_fit">Scale picture to fit the screen</string>
@@ -310,10 +308,13 @@
     <string name="settings_experimental_camera">Camera redirection</string>
     <string name="settings_experimental_camera_summary">Share a local camera with the remote session. Experimental, may be unstable.</string>
     <string name="experimental_feature_camera">Camera redirection</string>
+    <string name="settings_experimental_native_touch">Native touch input</string>
+    <string name="settings_experimental_native_touch_summary">Send real multi-touch contacts (MS-RDPEI) to the remote desktop instead of emulating mouse gestures. Only takes effect if the remote supports touch input; gestures are unavailable in this mode. Experimental, may be unstable.</string>
     <string name="dlg_title_experimental_feature">Experimental feature</string>
     <string name="dlg_msg_experimental_feature">%1$s is experimental. Enable it in the Experimental settings to use it.</string>
     <string name="preference_key_experimental_remoteapp" translatable="false">experimental.remoteapp</string>
     <string name="preference_key_experimental_camera" translatable="false">experimental.camera</string>
+    <string name="preference_key_experimental_native_touch" translatable="false">experimental.native_touch</string>
     <string name="preference_key_client_name" translatable="false">preference_key_client_name</string>
     <string name="preference_title_client_name">Client Name</string>
     <string name="preference_default_client_name" translatable="false">aFreeRDP</string>
@@ -326,7 +327,6 @@
     <string name="preference_key_ui_hide_navigation_bar" translatable="false">ui.hide_navigation_bar</string>
     <string name="preference_key_ui_ask_on_exit" translatable="false">ui.ask_on_exit</string>
     <string name="preference_key_ui_auto_scroll_touchpointer" translatable="false">ui.auto_scroll_touchpointer</string>
-    <string name="preference_key_ui_native_touch" translatable="false">ui.native_touch</string>
     <string name="preference_key_ui_network_stats" translatable="false">ui.network_stats</string>
     <string name="preference_key_ui_scale_to_fit" translatable="false">ui.scale_to_fit</string>
     <string name="preference_key_ui_invert_scrolling" translatable="false">ui.invert_scrolling</string>

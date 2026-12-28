@@ -29,10 +29,6 @@
         android:summary="@string/settings_ui_scale_to_fit_summary"
         android:title="@string/settings_ui_scale_to_fit" />
     <CheckBoxPreference
-        android:key="@string/preference_key_ui_native_touch"
-        android:summary="@string/settings_ui_native_touch_summary"
-        android:title="@string/settings_ui_native_touch" />
-    <CheckBoxPreference
         android:defaultValue="true"
         android:key="@string/preference_key_ui_network_stats"
         android:summary="@string/settings_ui_network_stats_summary"

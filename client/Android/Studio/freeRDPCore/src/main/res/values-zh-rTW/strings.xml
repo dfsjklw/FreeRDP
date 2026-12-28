@@ -19,6 +19,8 @@
     <string name="menu_sys_keyboard">鍵盤</string>
     <string name="menu_ext_keyboard">功能鍵</string>
     <string name="menu_touch_pointer">觸控指標</string>
+    <string name="settings_ui_scale_to_fit">畫面縮放以適應螢幕</string>
+    <string name="settings_ui_scale_to_fit_summary">當遠端桌面解析度與螢幕不一致時等比縮放，使其填滿螢幕；仍可在此基礎上雙指縮放。</string>
     <!-- List section headers -->
     <!-- Search strings -->
     <!-- List placeholder labels -->

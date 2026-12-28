@@ -129,6 +129,7 @@ public class SessionActivity extends AppCompatActivity
 
 	private int screen_width;
 	private int screen_height;
+	private int lastViewportWidth = 0;
 
 	private BookmarkBase pendingConnectBookmark = null;
 	private boolean connectCancelledByUser = false;
@@ -252,6 +253,20 @@ public class SessionActivity extends AppCompatActivity
 				                   scrollView.getPaddingRight();
 				    screen_height = scrollView.getHeight() - scrollView.getPaddingTop() -
 				                    scrollView.getPaddingBottom();
+
+				    // keep the fit scale steady while the keyboard is up so the desktop does not
+				    // suddenly shrink to half size and bounce back when the keyboard closes
+				    View extKeyboard = findViewById(R.id.extended_keyboard);
+				    boolean keyboardVisible =
+				        (extKeyboard != null && extKeyboard.getVisibility() == View.VISIBLE) ||
+				        (inputManager != null && inputManager.isSoftInputActive());
+				    if (sessionView != null && (!keyboardVisible || !sessionView.hasViewport() ||
+				                                screen_width != lastViewportWidth))
+				    {
+					    if (screen_width > 0)
+						    lastViewportWidth = screen_width;
+					    sessionView.setViewport(screen_width, screen_height);
+				    }
 
 				    // start session
 				    if (!sessionRunning && getIntent() != null)
@@ -662,6 +677,11 @@ public class SessionActivity extends AppCompatActivity
 	{
 		Log.v(TAG, "bindSession called");
 		session.setUIEventListener(this);
+		// a bookmarked resolution that differs from the screen is scaled up to fill it
+		sessionView.setScaleToFit(ApplicationSettingsActivity.getScaleToFit(this));
+		if (screen_width > 0)
+			lastViewportWidth = screen_width;
+		sessionView.setViewport(screen_width, screen_height);
 		sessionView.onSurfaceChange(session);
 		scrollView.requestLayout();
 

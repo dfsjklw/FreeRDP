@@ -104,6 +104,7 @@ struct S_FREERDP_DSP_CONTEXT
 #if defined(WITH_LAME)
 	lame_t lame;
 	hip_t hip;
+	size_t hip_pending; /* upper limit for the input hip holds */
 #endif
 #if defined(WITH_OPUS)
 	OpusDecoder* opus_decoder;
@@ -117,7 +118,11 @@ struct S_FREERDP_DSP_CONTEXT
 #endif
 
 #if defined(WITH_FAAC)
+#if defined(FAAC_VERSION_MAJOR)
+	faac_encoder* faac;
+#else
 	faacEncHandle faac;
+#endif
 	unsigned long faacInputSamples;
 	unsigned long faacMaxOutputBytes;
 #endif
@@ -596,6 +601,38 @@ static BOOL valid_mp3_format(const FREERDP_DSP_CONTEXT* WINPR_RESTRICT context)
 	return TRUE;
 }
 
+/* hip keeps its input until it has decoded it. It has no function to drop it and none to tell
+ * how much it holds, so the input is counted here and above this limit a new decoder replaces
+ * the old one. The sizes of the decoded frames are known as a lower limit only (see
+ * freerdp_dsp_mp3_frame_size), so the count creeps up by some 100 bytes per second of audio
+ * for a valid stream as well, which then loses a frame every few hours. */
+#define MP3_MAX_PENDING (1024ull * 1024ull)
+
+static void freerdp_dsp_mp3_decoder_discard(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context)
+{
+	WINPR_ASSERT(context);
+
+	hip_decode_exit(context->hip);
+	context->hip = hip_decode_init();
+	context->hip_pending = 0;
+}
+
+/* A lower limit for the size in bytes of the frame hip just returned samples for, which is all
+ * that is known about what it took from its input: hip derives the bitrate it reports from the
+ * size of the frame and rounds it to kbit/s. */
+static size_t freerdp_dsp_mp3_frame_size(const mp3data_struct* WINPR_RESTRICT header)
+{
+	WINPR_ASSERT(header);
+
+	if ((header->bitrate <= 0) || (header->framesize <= 0) || (header->samplerate <= 0))
+		return 0;
+
+	const UINT64 bitrate2 = 2ull * (UINT64)header->bitrate - 1ull; /* [500 bit/s], rounded down */
+	const UINT64 size =
+	    bitrate2 * 125ull * (UINT64)header->framesize / (2ull * (UINT64)header->samplerate);
+	return (size_t)MIN(size, SIZE_MAX);
+}
+
 static BOOL freerdp_dsp_decode_mp3(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
                                    const BYTE* WINPR_RESTRICT src, size_t size,
                                    wStream* WINPR_RESTRICT out)
@@ -605,9 +642,13 @@ static BOOL freerdp_dsp_decode_mp3(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	 */
 	const size_t OUTSIZE_CLIPPED = (4096 * sizeof(short));
 
-	if (!context || !src || !out)
+	if (!context || !context->hip || !src || !out)
 		return FALSE;
 	if (!valid_mp3_format(context))
+		return FALSE;
+
+	/* Only stereo is implemented, check before the decoder queues data it will never decode */
+	if (context->common.format.nChannels != 2)
 		return FALSE;
 
 	const size_t buffer_size = MAX(OUTSIZE_CLIPPED, 2ull * context->common.format.nChannels *
@@ -615,6 +656,11 @@ static BOOL freerdp_dsp_decode_mp3(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 
 	if (!Stream_EnsureCapacity(context->common.buffer, 2ull * buffer_size))
 		return FALSE;
+
+	/* Every byte the decoder is given counts as pending, and only the frames that it returns
+	 * samples for are known to have left it again. */
+	const BOOL full = (context->hip_pending > MP3_MAX_PENDING);
+	context->hip_pending += size;
 
 	mp3data_struct header = WINPR_C_ARRAY_INIT;
 	short* pcm_l = Stream_BufferAs(context->common.buffer, short);
@@ -624,46 +670,59 @@ static BOOL freerdp_dsp_decode_mp3(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 	    WINPR_CAST_CONST_PTR_AWAY(/* API is not modifying content */ src, unsigned char*), size,
 	    pcm_l, pcm_r, &header);
 
-	if ((rc <= 0) || (header.header_parsed != 1) || (header.samplerate <= 0) ||
-	    (header.framesize <= 0))
+	if (rc == 0)
+	{
+		/* No samples (yet), the decoder keeps the data. Give up on what it holds if that was
+		 * too much already, it might never find anything in there that it can decode. */
+		if (full)
+			goto fail;
 		return FALSE;
+	}
+
+	/* The decoder returned (at most) one frame and still holds the rest of the input, which is
+	 * only consumed by the loop below. Every failure from here on must discard it. */
+	if ((rc < 0) || (header.header_parsed != 1) || (header.samplerate <= 0) ||
+	    (header.framesize <= 0))
+		goto fail;
 
 	if ((size_t)header.samplerate != context->common.format.nSamplesPerSec)
-		return FALSE;
-
-	if (context->common.format.nChannels != 2)
-		return FALSE;
+		goto fail;
 
 	if (header.stereo != context->common.format.nChannels)
-		return FALSE;
+		goto fail;
 
 	if ((size_t)header.framesize > buffer_size / sizeof(short))
-		return FALSE;
-
-	if (!Stream_EnsureRemainingCapacity(out, (size_t)rc * context->common.format.nChannels * 2ull))
-		return FALSE;
-
-	for (int x = 0; x < rc; x++)
-	{
-		Stream_Write_UINT16(out, (UINT16)pcm_l[x]);
-		Stream_Write_UINT16(out, (UINT16)pcm_r[x]);
-	}
+		goto fail;
 
 	do
 	{
-		rc = hip_decode1(context->hip, nullptr, 0, pcm_l, pcm_r);
 		if (!Stream_EnsureRemainingCapacity(out,
 		                                    (size_t)rc * context->common.format.nChannels * 2ull))
-			return FALSE;
+			goto fail;
 
 		for (int x = 0; x < rc; x++)
 		{
 			Stream_Write_UINT16(out, (UINT16)pcm_l[x]);
 			Stream_Write_UINT16(out, (UINT16)pcm_r[x]);
 		}
+
+		context->hip_pending -= MIN(context->hip_pending, freerdp_dsp_mp3_frame_size(&header));
+
+		rc = hip_decode1_headers(context->hip, nullptr, 0, pcm_l, pcm_r, &header);
+		if (rc < 0)
+			goto fail;
 	} while (rc > 0);
 
+	/* 0 samples does not only mean that the decoder is out of input, it also returns that for
+	 * a frame it failed to decode. The frames behind such a frame are still in the decoder. */
+	if (context->hip_pending > MP3_MAX_PENDING)
+		freerdp_dsp_mp3_decoder_discard(context);
+
 	return TRUE;
+
+fail:
+	freerdp_dsp_mp3_decoder_discard(context);
+	return FALSE;
 }
 
 static BOOL freerdp_dsp_encode_mp3(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
@@ -736,6 +795,17 @@ static BOOL freerdp_dsp_encode_faac(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 			const size_t outLen = Stream_GetRemainingCapacity(out);
 			if ((outLen > UINT_MAX) || (context->faacInputSamples > UINT_MAX))
 				return FALSE;
+#if defined(FAAC_VERSION_MAJOR)
+			uint32_t bytes_written = 0;
+			const faac_status status = faac_encoder_encode(
+			    context->faac, Stream_Buffer(context->common.buffer),
+			    WINPR_ASSERTING_INT_CAST(uint32_t, context->faacInputSamples), Stream_Pointer(out),
+			    WINPR_ASSERTING_INT_CAST(uint32_t, outLen), &bytes_written);
+			if (status < 0)
+				return FALSE;
+			if (bytes_written > 0)
+				Stream_Seek(out, bytes_written);
+#else
 			const int rc =
 			    faacEncEncode(context->faac, Stream_BufferAs(context->common.buffer, int32_t),
 			                  WINPR_ASSERTING_INT_CAST(unsigned int, context->faacInputSamples),
@@ -744,6 +814,7 @@ static BOOL freerdp_dsp_encode_faac(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 				return FALSE;
 			if (rc > 0)
 				Stream_Seek(out, (size_t)rc);
+#endif
 			Stream_ResetPosition(context->common.buffer);
 		}
 	}
@@ -861,6 +932,14 @@ static BOOL freerdp_dsp_decode_faad(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 		} cnv;
 		unsigned long samplerate = 0;
 		unsigned char channels = 0;
+
+		/* NeAACDecInit must only be called once per handle: every call allocates decoder
+		 * state that only NeAACDecClose releases. Start each setup from a fresh handle, this
+		 * might be a retry after a failed setup or the first data after a context reset. */
+		NeAACDecClose(context->faad);
+		context->faad = NeAACDecOpen();
+		if (!context->faad)
+			return FALSE;
 
 		cnv.cpv = src;
 		const long err = NeAACDecInit(context->faad, /* API is not modifying content */ cnv.pv,
@@ -1068,10 +1147,10 @@ static BOOL freerdp_dsp_encode_ima_adpcm(FREERDP_DSP_CONTEXT* WINPR_RESTRICT con
 
 		if (Stream_GetPosition(context->common.buffer) >= context->adpcm.ima.packet_size)
 		{
-			const BYTE* bsrc = Stream_Buffer(context->common.buffer);
 			if (!Stream_EnsureRemainingCapacity(context->common.buffer,
 			                                    context->adpcm.ima.packet_size))
 				return FALSE;
+			const BYTE* bsrc = Stream_Buffer(context->common.buffer);
 			Stream_Write(out, bsrc, context->adpcm.ima.packet_size);
 			Stream_ResetPosition(context->common.buffer);
 		}
@@ -1497,7 +1576,11 @@ void freerdp_dsp_context_free(FREERDP_DSP_CONTEXT* context)
 #if defined(WITH_FAAC)
 
 		if (context->faac)
-			faacEncClose(context->faac);
+#if defined(FAAC_VERSION_MAJOR)
+		    faac_encoder_close(&context->faac);
+#else
+		    faacEncClose(context->faac);
+#endif
 
 #endif
 #if defined(WITH_SOXR)
@@ -1896,6 +1979,39 @@ BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 
 	if (context->common.encoder)
 	{
+#if defined(FAAC_VERSION_MAJOR)
+		faac_params params = WINPR_C_ARRAY_INIT;
+		faac_encoder_info info = WINPR_C_ARRAY_INIT;
+
+		if (targetFormat->wBitsPerSample != 16)
+			return FALSE;
+
+		if (context->faac)
+			faac_encoder_close(&context->faac);
+
+		if (faac_params_init(&params, sizeof(params)) < 0)
+			return FALSE;
+
+		params.sample_rate = targetFormat->nSamplesPerSec;
+		params.channels = targetFormat->nChannels;
+		params.input_format = FAAC_INPUT_16BIT;
+		params.stream_format = FAAC_STREAM_RAW;
+		params.flags = FAAC_FLAG_TNS;
+		params.bandwidth = targetFormat->nAvgBytesPerSec;
+
+		if (faac_encoder_open(&params, &context->faac) < 0)
+			return FALSE;
+
+		info.struct_size = sizeof(info);
+		if (faac_encoder_get_info(context->faac, &info) < 0)
+		{
+			faac_encoder_close(&context->faac);
+			return FALSE;
+		}
+
+		context->faacInputSamples = (unsigned long)info.frame_samples * targetFormat->nChannels;
+		context->faacMaxOutputBytes = info.max_output_bytes;
+#else
 		faacEncConfigurationPtr cfg = nullptr;
 
 		if (targetFormat->wBitsPerSample != 16)
@@ -1919,6 +2035,7 @@ BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 		const int rc = faacEncSetConfiguration(context->faac, cfg);
 		if (rc <= 0)
 			return FALSE;
+#endif
 	}
 
 #endif
@@ -1927,7 +2044,10 @@ BOOL freerdp_dsp_context_reset(FREERDP_DSP_CONTEXT* WINPR_RESTRICT context,
 		soxr_io_spec_t iospec = soxr_io_spec(SOXR_INT16, SOXR_INT16);
 		soxr_error_t error = nullptr;
 
-		if (context->common.format.wBitsPerSample != 16)
+		/* SOXR operates on 16 bit PCM samples only. Variable-length codecs like GSM610 have no
+		 * sample width and report wBitsPerSample == 0, they must not be rejected here. */
+		if ((context->common.format.wBitsPerSample != 16) &&
+		    (context->common.format.wBitsPerSample != 0))
 			return FALSE;
 
 		soxr_delete(context->sox);

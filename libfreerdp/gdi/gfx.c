@@ -25,6 +25,7 @@
 
 #include <winpr/assert.h>
 #include <winpr/cast.h>
+#include <winpr/sysinfo.h>
 
 #include <freerdp/api.h>
 #include <freerdp/log.h>
@@ -38,6 +39,29 @@
 /* Maximum number of rectangles kept in gdiGfxSurface::invalidRegion before it is replaced by its
  * bounding box. */
 #define GDI_GFX_MAX_INVALID_RECTS 256
+
+#if defined(WITH_GFX_AV1) || defined(WITH_GFX_H264)
+/* A decoder's verdict for the channel's statistics, the time includes the colour conversion */
+static void gdi_report_decode(RdpgfxClientContext* context, UINT32 codecId, UINT64 startNS,
+                              const gdiGfxSurface* surface)
+{
+	const UINT64 decodeNS = winpr_GetTickCount64NS() - startNS;
+	FREERDP_DECODE_RESULT result = WINPR_C_ARRAY_INIT;
+	BOOL valid = FALSE;
+#if defined(WITH_GFX_AV1)
+	if (codecId == RDPGFX_CODECID_AV1)
+		valid = freerdp_av1_context_get_last_decode(surface->av1, &result);
+#endif
+#if defined(WITH_GFX_H264)
+	if ((codecId == RDPGFX_CODECID_AVC420) || (codecId == RDPGFX_CODECID_AVC444) ||
+	    (codecId == RDPGFX_CODECID_AVC444v2))
+		valid = h264_context_get_last_decode(surface->h264, &result);
+#endif
+	if (valid)
+		IFCALL(context->DecodeResult, context, WINPR_ASSERTING_INT_CAST(UINT16, codecId), &result,
+		       decodeNS);
+}
+#endif
 
 WINPR_ATTR_NODISCARD
 static BOOL is_rect_valid(const RECTANGLE_16* rect, size_t width, size_t height)
@@ -196,6 +220,12 @@ static UINT gdi_ResetGraphics(RdpgfxClientContext* context,
 	{
 		const UINT32 width = (UINT32)MAX(0, gdi->width);
 		const UINT32 height = (UINT32)MAX(0, gdi->height);
+
+		if (!context->codecs)
+		{
+			WLog_ERR(TAG, "global GDI codecs aren't set");
+			goto fail;
+		}
 
 		if (!freerdp_client_codecs_reset(
 		        context->codecs, freerdp_settings_get_codecs_flags(settings), width, height))
@@ -540,9 +570,12 @@ static UINT gdi_SurfaceCommand_AV1(rdpGdi* gdi, RdpgfxClientContext* context,
 		return ERROR_INTERNAL_ERROR;
 
 	meta = &(bs->meta);
+	const UINT64 startNS = winpr_GetTickCount64NS();
 	rc = freerdp_av1_decompress(surface->av1, bs->data, bs->length, surface->data, surface->format,
 	                            surface->scanline, surface->width, surface->height,
 	                            meta->regionRects, meta->numRegionRects);
+
+	gdi_report_decode(context, cmd->codecId, startNS, surface);
 
 	if (rc < 0)
 	{
@@ -631,8 +664,7 @@ static UINT gdi_SurfaceCommand_AV2(rdpGdi* gdi, RdpgfxClientContext* context,
 
 	for (UINT32 i = 0; i < meta->numRegionRects; i++)
 	{
-		if (!region16_union_rect(&(surface->invalidRegion), &(surface->invalidRegion),
-		                         &(meta->regionRects[i])))
+		if (!gdi_surface_invalidate_rect(surface, &(meta->regionRects[i])))
 			goto fail;
 	}
 
@@ -806,8 +838,8 @@ static UINT gdi_SurfaceCommand_Planar(rdpGdi* gdi, RdpgfxClientContext* context,
 
 	if (!freerdp_bitmap_decompress_planar(surface->codecs->planar, cmd->data, cmd->length,
 	                                      cmd->width, cmd->height, DstData, surface->format,
-	                                      surface->scanline, cmd->left, cmd->top, cmd->width,
-	                                      cmd->height, FALSE))
+	                                      surface->scanline, cmd->left, cmd->top, surface->width,
+	                                      surface->height, FALSE))
 		return ERROR_INTERNAL_ERROR;
 
 	invalidRect.left = (UINT16)MIN(UINT16_MAX, cmd->left);
@@ -867,9 +899,9 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
 			return ERROR_NOT_ENOUGH_MEMORY;
 		}
 
-		if (!h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_HW_ACCEL,
-		                             (UINT32)freerdp_settings_get_bool(gdi->context->settings,
-		                                                               FreeRDP_SoftwareGdi) == 0))
+		if (!h264_context_set_option(
+		        surface->h264, H264_CONTEXT_OPTION_HW_ACCEL,
+		        freerdp_settings_get_bool(gdi->context->settings, FreeRDP_SoftwareGdi) ? 0 : 1))
 			return ERROR_INTERNAL_ERROR;
 
 		if (!h264_context_reset(surface->h264, surface->width, surface->height))
@@ -888,9 +920,12 @@ static UINT gdi_SurfaceCommand_AVC420(rdpGdi* gdi, RdpgfxClientContext* context,
 		return ERROR_INTERNAL_ERROR;
 
 	meta = &(bs->meta);
+	const UINT64 startNS = winpr_GetTickCount64NS();
 	rc = avc420_decompress(surface->h264, bs->data, bs->length, surface->data, surface->format,
 	                       surface->scanline, surface->width, surface->height, meta->regionRects,
 	                       meta->numRegionRects);
+
+	gdi_report_decode(context, cmd->codecId, startNS, surface);
 
 	if (rc < 0)
 	{
@@ -951,9 +986,9 @@ static UINT gdi_SurfaceCommand_HEVC(rdpGdi* gdi, RdpgfxClientContext* context,
 			return ERROR_NOT_ENOUGH_MEMORY;
 		}
 
-		if (!freerdp_hevc_context_set_option(surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL,
-		                                     (UINT32)freerdp_settings_get_bool(
-		                                         gdi->context->settings, FreeRDP_SoftwareGdi) == 0))
+		if (!freerdp_hevc_context_set_option(
+		        surface->hevc, FREERDP_HEVC_CONTEXT_OPTION_HW_ACCEL,
+		        freerdp_settings_get_bool(gdi->context->settings, FreeRDP_SoftwareGdi) ? 0 : 1))
 			return ERROR_INTERNAL_ERROR;
 
 		if (!freerdp_hevc_context_reset(surface->hevc, surface->width, surface->height))
@@ -1059,9 +1094,9 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
 			return ERROR_NOT_ENOUGH_MEMORY;
 		}
 
-		if (!h264_context_set_option(surface->h264, H264_CONTEXT_OPTION_HW_ACCEL,
-		                             (UINT32)freerdp_settings_get_bool(gdi->context->settings,
-		                                                               FreeRDP_SoftwareGdi) == 0))
+		if (!h264_context_set_option(
+		        surface->h264, H264_CONTEXT_OPTION_HW_ACCEL,
+		        freerdp_settings_get_bool(gdi->context->settings, FreeRDP_SoftwareGdi) ? 0 : 1))
 			return ERROR_INTERNAL_ERROR;
 		if (!h264_context_reset(surface->h264, surface->width, surface->height))
 			return ERROR_INTERNAL_ERROR;
@@ -1082,10 +1117,13 @@ static UINT gdi_SurfaceCommand_AVC444(rdpGdi* gdi, RdpgfxClientContext* context,
 	avc2 = &bs->bitstream[1];
 	meta1 = &avc1->meta;
 	meta2 = &avc2->meta;
+	const UINT64 startNS = winpr_GetTickCount64NS();
 	rc = avc444_decompress(surface->h264, bs->LC, meta1->regionRects, meta1->numRegionRects,
 	                       avc1->data, avc1->length, meta2->regionRects, meta2->numRegionRects,
 	                       avc2->data, avc2->length, surface->data, surface->format,
 	                       surface->scanline, surface->width, surface->height, cmd->codecId);
+
+	gdi_report_decode(context, cmd->codecId, startNS, surface);
 
 	if (rc < 0)
 	{
@@ -1576,11 +1614,12 @@ static UINT gdi_CreateSurface(RdpgfxClientContext* context,
 
 	if (!freerdp_settings_get_bool(gdi->context->settings, FreeRDP_DeactivateClientDecoding))
 	{
-		WINPR_ASSERT(context->codecs);
+		/* nullptr if gdi_graphics_pipeline_init_ex failed to set up the codecs */
 		surface->codecs = context->codecs;
 
 		if (!surface->codecs)
 		{
+			WLog_ERR(TAG, "global GDI codecs aren't set");
 			free(surface);
 			goto fail;
 		}
@@ -2394,6 +2433,11 @@ BOOL gdi_graphics_pipeline_init_ex(rdpGdi* gdi, RdpgfxClientContext* gfx,
 	gfx->UnmapWindowForSurface = unmap;
 	gfx->UpdateSurfaceArea = update;
 
+	/* The callbacks installed above lock gfx->mux and stay registered if the codec setup below
+	 * fails, so the lock must be initialized before anything can fail. */
+	InitializeCriticalSection(&gfx->mux);
+	PROFILER_CREATE(gfx->SurfaceProfiler, "GFX-PROFILER")
+
 	if (!freerdp_settings_get_bool(settings, FreeRDP_DeactivateClientDecoding))
 	{
 		const UINT32 w = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
@@ -2404,10 +2448,13 @@ BOOL gdi_graphics_pipeline_init_ex(rdpGdi* gdi, RdpgfxClientContext* gfx,
 		if (!gfx->codecs)
 			return FALSE;
 		if (!freerdp_client_codecs_prepare(gfx->codecs, FREERDP_CODEC_ALL, w, h))
+		{
+			/* Do not leave half initialized codecs behind, the callbacks reject nullptr */
+			freerdp_client_codecs_free(gfx->codecs);
+			gfx->codecs = nullptr;
 			return FALSE;
+		}
 	}
-	InitializeCriticalSection(&gfx->mux);
-	PROFILER_CREATE(gfx->SurfaceProfiler, "GFX-PROFILER")
 
 	/**
 	 * gdi->graphicsReset will be removed in FreeRDP v3 from public headers,

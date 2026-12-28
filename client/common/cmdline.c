@@ -48,6 +48,7 @@
 #include <freerdp/channels/remdesk.h>
 #include <freerdp/channels/rdpsnd.h>
 #include <freerdp/channels/disp.h>
+#include <freerdp/channels/rdpemsc.h>
 #include <freerdp/crypto/crypto.h>
 #include <freerdp/locale/keyboard.h>
 #include <freerdp/utils/passphrase.h>
@@ -62,6 +63,8 @@
 #if defined(CHANNEL_AINPUT_CLIENT)
 #include <freerdp/channels/ainput.h>
 #endif
+
+#include <freerdp/channels/rdpeci.h>
 
 #include <freerdp/channels/audin.h>
 #include <freerdp/channels/echo.h>
@@ -770,6 +773,8 @@ BOOL freerdp_client_print_command_line_help_ex(int argc, char** argv,
 	printf("\n");
 #if defined(CHANNEL_RDPECAM_CLIENT)
 	printf("Camera Redirection: /dvc:rdpecam[,sys:<sys>]\n");
+	printf("Camera Redirection, selected cameras only (* for all, a leading - excludes):\n");
+	printf("    /dvc:rdpecam,device:*|[-]<camera id or name>[,device:...]\n");
 	printf("Camera Redirection, playing a movie file as camera (requires FFmpeg):\n");
 	printf("    /dvc:rdpecam,sys:movie,file:<path>[,name:<camera name>]\n");
 	printf("Camera Redirection, GStreamer pipeline as camera (requires GStreamer):\n");
@@ -3360,6 +3365,51 @@ int parse_bpp_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 	return 0;
 }
 
+#if defined(WITH_LIBSMB2)
+WINPR_ATTR_NODISCARD
+static int parse_shadow_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
+{
+	WINPR_ASSERT(settings);
+	WINPR_ASSERT(arg);
+
+	int rc = CHANNEL_RC_OK;
+	size_t count = 0;
+	char** ptr = CommandLineParseCommaSeparatedValues(arg->Value, &count);
+	if (!ptr || (count == 0))
+		rc = COMMAND_LINE_ERROR;
+	else
+	{
+		/* decimal digits only: "1x", "-1" or "010" (octal) must not pick another user's session */
+		const size_t digits = strspn(ptr[0], "0123456789");
+		errno = 0;
+		const unsigned long long id = strtoull(ptr[0], nullptr, 10);
+		if ((digits == 0) || (ptr[0][digits] != '\0') || (errno != 0) || (id > UINT32_MAX) ||
+		    !freerdp_settings_set_uint32(settings, FreeRDP_RemoteShadowSessionId, (UINT32)id) ||
+		    !freerdp_settings_set_bool(settings, FreeRDP_RemoteShadowMode, TRUE))
+			rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+
+		for (size_t x = 1; (rc == CHANNEL_RC_OK) && (x < count); x++)
+		{
+			const char* val = ptr[x];
+			FreeRDP_Settings_Keys_Bool key = FreeRDP_RemoteShadowControl;
+			if (option_equals(val, "control"))
+				key = FreeRDP_RemoteShadowControl;
+			else if (option_equals(val, "noconsent"))
+				key = FreeRDP_RemoteShadowNoConsentPrompt;
+			else
+			{
+				rc = COMMAND_LINE_ERROR_UNEXPECTED_VALUE;
+				break;
+			}
+			if (!freerdp_settings_set_bool(settings, key, TRUE))
+				rc = COMMAND_LINE_ERROR;
+		}
+	}
+	CommandLineParserFree(ptr);
+	return rc;
+}
+#endif
+
 WINPR_ATTR_NODISCARD
 static int parse_kbd_options(rdpSettings* settings, const COMMAND_LINE_ARGUMENT_A* arg)
 {
@@ -4594,7 +4644,11 @@ static BOOL parse_gateway_host_option(rdpSettings* settings, const char* host)
 		if (!freerdp_settings_set_uint32(settings, FreeRDP_GatewayPort, (UINT32)port))
 			return FALSE;
 	}
-	if (!freerdp_settings_set_bool(settings, FreeRDP_GatewayUseSameCredentials, TRUE))
+	/* Gateway credentials may precede the host and must stay separate from the RDP ones. */
+	const BOOL sameCredentials = !freerdp_settings_get_string(settings, FreeRDP_GatewayUsername) &&
+	                             !freerdp_settings_get_string(settings, FreeRDP_GatewayDomain) &&
+	                             !freerdp_settings_get_string(settings, FreeRDP_GatewayPassword);
+	if (!freerdp_settings_set_bool(settings, FreeRDP_GatewayUseSameCredentials, sameCredentials))
 		return FALSE;
 	if (!freerdp_set_gateway_usage_method(settings, TSC_PROXY_MODE_DIRECT))
 		return FALSE;
@@ -4859,6 +4913,17 @@ static BOOL parse_gateway_options(rdpSettings* settings, const COMMAND_LINE_ARGU
 					goto fail;
 				validOption = TRUE;
 				allowHttpOpts = FALSE;
+			}
+
+			if (option_equals(argval, "udp") || option_starts_with("udp:", argval))
+			{
+				const PARSE_ON_OFF_RESULT bval = parse_on_off_option(argval);
+				if (bval == PARSE_FAIL)
+					goto fail;
+				if (!freerdp_settings_set_bool(settings, FreeRDP_GatewayUdpTransport,
+				                               bval != PARSE_OFF))
+					goto fail;
+				validOption = TRUE;
 			}
 
 			if (allowHttpOpts)
@@ -5662,6 +5727,14 @@ static int parse_command_line(rdpSettings* settings, const COMMAND_LINE_ARGUMENT
 			if (!freerdp_settings_set_string(settings, FreeRDP_UserSpecifiedServerName, arg->Value))
 				return fail_at(arg, COMMAND_LINE_ERROR_MEMORY);
 		}
+#if defined(WITH_LIBSMB2)
+		CommandLineSwitchCase(arg, "shadow")
+		{
+			const int rc = parse_shadow_options(settings, arg);
+			if (rc != 0)
+				return fail_at(arg, rc);
+		}
+#endif
 		CommandLineSwitchCase(arg, "shell")
 		{
 			if (!freerdp_settings_set_string(settings, FreeRDP_AlternateShell, arg->Value))
@@ -5979,6 +6052,12 @@ static int parse_command_line(rdpSettings* settings, const COMMAND_LINE_ARGUMENT
 			if (!freerdp_settings_set_uint64(settings, FreeRDP_ParentWindowId, (UINT64)val))
 				return fail_at(arg, COMMAND_LINE_ERROR);
 		}
+		CommandLineSwitchCase(arg, "client-address")
+		{
+			if (!freerdp_settings_set_string(settings, FreeRDP_UserSpecifiedClientAddress,
+			                                 arg->Value))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
 		CommandLineSwitchCase(arg, "client-build-number")
 		{
 			const int rc =
@@ -6282,6 +6361,9 @@ static int freerdp_client_settings_parse_command_line_arguments_int(
 	status = parse_command_line(settings, arg, handle_option, handle_userdata, &promptForPassword,
 	                            &user);
 
+	/* Hide secrets passed as arguments before the password prompts below block */
+	fill_credential_strings(largs);
+
 	if (user)
 	{
 		if (!freerdp_settings_get_string(settings, FreeRDP_Domain) && user)
@@ -6362,8 +6444,6 @@ static int freerdp_client_settings_parse_command_line_arguments_int(
 		const UINT32 port = freerdp_settings_get_uint32(settings, FreeRDP_ServerPort);
 		WLog_INFO(TAG, "/vmconnect uses custom port %" PRIu32, port);
 	}
-
-	fill_credential_strings(largs);
 
 	return status;
 }
@@ -6584,7 +6664,11 @@ int freerdp_client_settings_parse_command_line_arguments_with_flags(
 				return -1;
 			if (!value_to_uint(val, &result, 0, INT_MAX))
 				return -1;
+#if defined(_WIN32)
+			fp = _fdopen((int)result, "r");
+#else
 			fp = fdopen((int)result, "r");
+#endif
 			success = args_from_fp(fp, &aargc, &aargv, file, oargv[0]);
 		}
 		else if (strncmp(file, "env:", 4) == 0)
@@ -6700,11 +6784,19 @@ BOOL freerdp_client_load_addins(rdpChannels* channels, rdpSettings* settings)
 #ifdef CHANNEL_VIDEO_CLIENT
 		{ FreeRDP_SupportVideoOptimized, VIDEO_CHANNEL_NAME, nullptr },
 #endif
+#ifdef CHANNEL_RDPECI_CLIENT
+		/* keyboard and mouse on a dynamic channel, which can move to a multitransport tunnel */
+		{ FreeRDP_SupportMultitransportUdp, RDPECI_CHANNEL_NAME, nullptr },
+#endif
 #ifdef CHANNEL_RDPEAR_CLIENT
 		{ FreeRDP_RemoteCredentialGuard, RDPEAR_CHANNEL_NAME, nullptr },
 #endif
 #ifdef CHANNEL_RDPEWA_CLIENT
 		{ FreeRDP_RedirectWebAuthN, RDPEWA_CHANNEL_NAME, nullptr },
+#endif
+#ifdef CHANNEL_RDPEMSC_CLIENT
+		/* the pointer on a dynamic channel, which can then move to a multitransport tunnel */
+		{ FreeRDP_SupportMultitransportUdp, RDPEMSC_CHANNEL_NAME, nullptr },
 #endif
 	};
 
@@ -6934,13 +7026,23 @@ BOOL freerdp_client_load_addins(rdpChannels* channels, rdpSettings* settings)
 			return FALSE;
 	}
 
-	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteAssistanceMode))
+	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteAssistanceMode) &&
+	    !freerdp_settings_get_bool(settings, FreeRDP_RemoteShadowMode))
 	{
 		if (!freerdp_settings_set_bool(settings, FreeRDP_EncomspVirtualChannel, TRUE))
 			return FALSE;
 		if (!freerdp_settings_set_bool(settings, FreeRDP_RemdeskVirtualChannel, TRUE))
 			return FALSE;
 		if (!freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, FALSE))
+			return FALSE;
+	}
+
+	/* a shadow connection is a remote assistance connection authenticated with NLA */
+	if (freerdp_settings_get_bool(settings, FreeRDP_RemoteShadowMode))
+	{
+		if (!freerdp_settings_set_bool(settings, FreeRDP_EncomspVirtualChannel, TRUE))
+			return FALSE;
+		if (!freerdp_settings_set_bool(settings, FreeRDP_RemdeskVirtualChannel, TRUE))
 			return FALSE;
 	}
 

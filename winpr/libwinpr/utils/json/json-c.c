@@ -23,6 +23,7 @@
 #include <winpr/file.h>
 #include <winpr/json.h>
 #include <winpr/assert.h>
+#include <winpr/cast.h>
 
 #if !defined(WITH_JSONC)
 #error "This file must only be compiled when json-c is enabled"
@@ -76,8 +77,9 @@ size_t WINPR_JSON_GetArraySize(const WINPR_JSON* array)
 
 WINPR_JSON* WINPR_JSON_GetObjectItem(const WINPR_JSON* object, const char* string)
 {
-	struct json_object_iterator it = json_object_iter_begin((const json_object*)object);
-	struct json_object_iterator itEnd = json_object_iter_end((const json_object*)object);
+	json_object* obj = WINPR_CAST_CONST_PTR_AWAY(object, json_object*);
+	struct json_object_iterator it = json_object_iter_begin(obj);
+	struct json_object_iterator itEnd = json_object_iter_end(obj);
 	while (!json_object_iter_equal(&it, &itEnd))
 	{
 		const char* key = json_object_iter_peek_name(&it);
@@ -97,7 +99,7 @@ WINPR_JSON* WINPR_JSON_GetObjectItemCaseSensitive(const WINPR_JSON* object, cons
 
 BOOL WINPR_JSON_HasObjectItem(const WINPR_JSON* object, const char* string)
 {
-	return json_object_object_get_ex((const json_object*)object, string, nullptr);
+	return json_object_object_get_ex((const json_object*)object, string, nullptr) != 0;
 }
 
 const char* WINPR_JSON_GetErrorPtr(void)
@@ -160,12 +162,12 @@ BOOL WINPR_JSON_IsTrue(const WINPR_JSON* item)
 
 BOOL WINPR_JSON_IsBool(const WINPR_JSON* item)
 {
-	return json_object_is_type((const json_object*)item, json_type_boolean);
+	return json_object_is_type((const json_object*)item, json_type_boolean) != 0;
 }
 
 BOOL WINPR_JSON_IsNull(const WINPR_JSON* item)
 {
-	return json_object_is_type((const json_object*)item, json_type_null);
+	return json_object_is_type((const json_object*)item, json_type_null) != 0;
 }
 
 BOOL WINPR_JSON_IsNumber(const WINPR_JSON* item)
@@ -176,17 +178,17 @@ BOOL WINPR_JSON_IsNumber(const WINPR_JSON* item)
 
 BOOL WINPR_JSON_IsString(const WINPR_JSON* item)
 {
-	return json_object_is_type((const json_object*)item, json_type_string);
+	return json_object_is_type((const json_object*)item, json_type_string) != 0;
 }
 
 BOOL WINPR_JSON_IsArray(const WINPR_JSON* item)
 {
-	return json_object_is_type((const json_object*)item, json_type_array);
+	return json_object_is_type((const json_object*)item, json_type_array) != 0;
 }
 
 BOOL WINPR_JSON_IsObject(const WINPR_JSON* item)
 {
-	return json_object_is_type((const json_object*)item, json_type_object);
+	return json_object_is_type((const json_object*)item, json_type_object) != 0;
 }
 
 WINPR_JSON* WINPR_JSON_CreateNull(void)

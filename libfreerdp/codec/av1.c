@@ -66,7 +66,8 @@ struct S_FREERDP_AV1_CONTEXT
 #if defined(WITH_LIBAOM)
 	aom_codec_ctx_t ctx;
 	aom_codec_enc_cfg_t ecfg;
-	aom_codec_pts_t framecount;
+	aom_codec_pts_t pts; /* the next frame's time in ms (AV1_AOM_TIMEBASE) */
+	UINT64 lastFrameNS;  /* when the last frame came, 0: none yet */
 	aom_enc_frame_flags_t eflags;
 	aom_codec_flags_t flags;
 	aom_codec_iface_t* iface;
@@ -101,7 +102,16 @@ struct S_FREERDP_AV1_CONTEXT
 	UINT32 yuvWidth;
 	UINT32 yuvStride[3];
 	UINT32 yuvHeight;
+	FREERDP_DECODE_RESULT lastDecode;
 };
+
+#if defined(WITH_DAV1D)
+#define AV1_SOFTWARE_DECODER "dav1d"
+#elif defined(WITH_LIBAOM)
+#define AV1_SOFTWARE_DECODER "libaom"
+#else
+#define AV1_SOFTWARE_DECODER nullptr
+#endif
 
 #if defined(WITH_LIBAOM)
 static void av1_aom_destroy(FREERDP_AV1_CONTEXT* av1)
@@ -115,6 +125,30 @@ static void av1_aom_destroy(FREERDP_AV1_CONTEXT* av1)
  * raises it to 7 only for frames of 1080 lines or more, so smaller desktops got the slowest
  * search. */
 #define AV1_AOM_RT_SPEED 10
+
+/* Rate control gives a frame about target bit rate x the frame's duration, and takes the frame
+ * rate from the durations. Frames come on damage, not at a fixed rate, so each frame gets the real
+ * time since the last one, in ms, kept between 1/200 s and 1/10 s: a frame after a pause gets at
+ * most 100 ms of bits, so it is not one big frame that holds up the next ones. The first frame
+ * gets 1/30 s, libaom's own guess. */
+#define AV1_AOM_TIMEBASE 1000
+#define AV1_AOM_FIRST_FRAME_MS 33
+#define AV1_AOM_MIN_FRAME_MS 5
+#define AV1_AOM_MAX_FRAME_MS 100
+
+static unsigned long av1_aom_frame_duration(FREERDP_AV1_CONTEXT* av1)
+{
+	const UINT64 now = winpr_GetTickCount64NS();
+	UINT64 ms = AV1_AOM_FIRST_FRAME_MS;
+	if (av1->lastFrameNS != 0)
+		ms = (now - av1->lastFrameNS) / 1000000ull;
+	av1->lastFrameNS = now;
+	if (ms < AV1_AOM_MIN_FRAME_MS)
+		return AV1_AOM_MIN_FRAME_MS;
+	if (ms > AV1_AOM_MAX_FRAME_MS)
+		return AV1_AOM_MAX_FRAME_MS;
+	return (unsigned long)ms;
+}
 
 /* libaom encodes on one thread by default; more than 4 did not make 1080p faster. */
 #define AV1_AOM_MAX_THREADS 4
@@ -502,8 +536,10 @@ INT32 freerdp_av1_compress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, DWORD
 	img->planes[1] = av1->yuvdata[1];
 	img->planes[2] = av1->yuvdata[2];
 
-	const aom_codec_err_t rc = aom_codec_encode(&av1->ctx, img, ++av1->framecount, 1, av1->eflags);
+	const unsigned long duration = av1_aom_frame_duration(av1);
+	const aom_codec_err_t rc = aom_codec_encode(&av1->ctx, img, av1->pts, duration, av1->eflags);
 	aom_img_free(img);
+	av1->pts += WINPR_ASSERTING_INT_CAST(aom_codec_pts_t, duration);
 
 	if (rc != AOM_CODEC_OK)
 	{
@@ -699,12 +735,27 @@ static INT32 av1_dav1d_drain_one(FREERDP_AV1_CONTEXT* av1, BYTE* pDstData, DWORD
 }
 #endif
 
+BOOL freerdp_av1_context_get_last_decode(const FREERDP_AV1_CONTEXT* av1,
+                                         FREERDP_DECODE_RESULT* result)
+{
+	if (!av1 || !result)
+		return FALSE;
+	*result = av1->lastDecode;
+	return TRUE;
+}
+
 INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UINT32 SrcSize,
                              BYTE* pDstData, DWORD DstFormat, UINT32 nDstStep, UINT32 nDstWidth,
                              UINT32 nDstHeight, const RECTANGLE_16* regionRects,
                              UINT32 numRegionRect)
 {
 	WINPR_ASSERT(av1);
+
+	/* A failure is what remains unless the decode gets to its end */
+	const FREERDP_DECODE_RESULT start = { .status = FREERDP_DECODE_FAILED,
+		                                  .backend = AV1_SOFTWARE_DECODER };
+	av1->lastDecode = start;
+
 	if (av1->encoder)
 	{
 		WLog_Print(av1->log, WLOG_ERROR, "av1->encoder: %d", av1->encoder);
@@ -717,14 +768,23 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 #if defined(WITH_AV1_VIDEOTOOLBOX)
 	if (av1->vt && av1->vtStream)
 	{
+		av1->lastDecode.backend = "VideoToolbox";
 		AV1_VT_PICTURE pic = WINPR_C_ARRAY_INIT;
 		const INT32 vrc = av1_vt_decode(av1->vt, pSrcData, SrcSize, &pic);
 		if (vrc == TRUE)
-			return av1_convert_planar(av1, pic.i444, pic.planes, pic.strides, pic.width, pic.height,
-			                          pDstData, DstFormat, nDstStep, nDstWidth, nDstHeight,
-			                          regionRects, numRegionRect);
+		{
+			const INT32 crc = av1_convert_planar(av1, pic.i444, pic.planes, pic.strides, pic.width,
+			                                     pic.height, pDstData, DstFormat, nDstStep,
+			                                     nDstWidth, nDstHeight, regionRects, numRegionRect);
+			if (crc >= 0)
+				av1->lastDecode.status = FREERDP_DECODE_PICTURE;
+			return crc;
+		}
 		if (vrc == FALSE)
+		{
+			av1->lastDecode.status = FREERDP_DECODE_NO_PICTURE;
 			return TRUE;
+		}
 		/* bad input: refused, the stream stays with VideoToolbox */
 		if (vrc == AV1_VT_INVALID)
 			return -1;
@@ -742,6 +802,7 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 			return vrc;
 		}
 		/* This temporal unit starts the stream, the software decoder starts with it. */
+		av1->lastDecode.backend = AV1_SOFTWARE_DECODER;
 	}
 #endif
 
@@ -751,7 +812,11 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 		const INT32 wrc = av1_wc_decode(av1->webcodecs, pSrcData, SrcSize, pDstData, DstFormat,
 		                                nDstStep, nDstWidth, nDstHeight);
 		if (wrc >= 0)
+		{
+			av1->lastDecode.backend = "WebCodecs";
+			av1->lastDecode.status = (wrc > 0) ? FREERDP_DECODE_PICTURE : FREERDP_DECODE_NO_PICTURE;
 			return TRUE;
+		}
 		/* fall back to the software decoder for the rest of the session */
 		if (wrc == AV1_WC_UNSUPPORTED)
 			WLog_Print(av1->log, WLOG_DEBUG, "surface format needs dav1d instead of WebCodecs");
@@ -764,6 +829,7 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 #endif
 
 #if defined(WITH_DAV1D)
+	BOOL picture = FALSE;
 	/* dav1d holds on to its input beyond this call (the OBUs behind a picture that was refused,
 	 * the tile groups of a frame that is not complete yet), but pSrcData is owned by the caller
 	 * and only valid until we return: the decoder gets its own, reference counted copy. */
@@ -794,6 +860,8 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 			dav1d_data_unref(&data);
 			return rc;
 		}
+		if (rc == TRUE)
+			picture = TRUE;
 	}
 	dav1d_data_unref(&data);
 
@@ -806,10 +874,13 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 			break;
 		if (rc != TRUE)
 			return rc;
+		picture = TRUE;
 	}
 
+	av1->lastDecode.status = picture ? FREERDP_DECODE_PICTURE : FREERDP_DECODE_NO_PICTURE;
 	return TRUE;
 #elif defined(WITH_LIBAOM)
+	BOOL picture = FALSE;
 	const aom_codec_err_t rc = aom_codec_decode(&av1->ctx, pSrcData, SrcSize, nullptr);
 	if (rc != AOM_CODEC_OK)
 	{
@@ -859,7 +930,9 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 #endif
 		{
 			const BYTE* pSrc[] = { img->planes[0], img->planes[1], img->planes[2] };
-			const UINT32 strides[] = { img->stride[0], img->stride[1], img->stride[2] };
+			const UINT32 strides[] = { WINPR_ASSERTING_INT_CAST(UINT32, img->stride[0]),
+				                       WINPR_ASSERTING_INT_CAST(UINT32, img->stride[1]),
+				                       WINPR_ASSERTING_INT_CAST(UINT32, img->stride[2]) };
 
 			primitives_t* primitives = primitives_get();
 			if (!primitives)
@@ -879,7 +952,7 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 					                               &roi);
 					break;
 				default:
-					WLog_Print(av1->log, WLOG_ERROR, "img->fmt %d not supported", img->fmt);
+					WLog_Print(av1->log, WLOG_ERROR, "img->fmt %u not supported", img->fmt);
 					return -1;
 			}
 		}
@@ -888,8 +961,10 @@ INT32 freerdp_av1_decompress(FREERDP_AV1_CONTEXT* av1, const BYTE* pSrcData, UIN
 			WLog_Print(av1->log, WLOG_ERROR, "RGB to YUV conversion failed: %d", rec);
 			return -1;
 		}
+		picture = TRUE;
 	}
 
+	av1->lastDecode.status = picture ? FREERDP_DECODE_PICTURE : FREERDP_DECODE_NO_PICTURE;
 	return TRUE;
 #endif
 }
@@ -922,7 +997,8 @@ BOOL freerdp_av1_context_reset(FREERDP_AV1_CONTEXT* av1, UINT32 width, UINT32 he
 			return FALSE;
 		}
 
-		av1->framecount = 0;
+		av1->pts = 0;
+		av1->lastFrameNS = 0;
 		av1->eflags = 0; // AOM_EFLAG_FORCE_KF;
 		av1->initialized = true;
 		av1->fullFrameNext = true;
@@ -1081,6 +1157,8 @@ FREERDP_AV1_CONTEXT* freerdp_av1_context_new(BOOL Compressor)
 			goto fail;
 		}
 		ctx->ecfg.g_threads = av1_aom_threads();
+		ctx->ecfg.g_timebase.num = 1;
+		ctx->ecfg.g_timebase.den = AV1_AOM_TIMEBASE;
 		ctx->speed = AV1_AOM_RT_SPEED;
 #else
 		WLog_Print(ctx->log, WLOG_ERROR,

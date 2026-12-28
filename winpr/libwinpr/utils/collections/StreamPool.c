@@ -59,6 +59,10 @@ struct s_wStreamPool
 	wLog* log;
 };
 
+/* The counters change under the pool's lock: read them only with it held (or before another
+ * thread can see the pool). A check before the lock read the capacity, another thread grew the
+ * arrays and took streams, then it read the count: in use > capacity, an abort of a healthy
+ * pool (#14568: sdl-freerdp aborted on that, in Stream_Release on a dynamic channel thread). */
 static inline void ispoolvalid(WINPR_ATTR_UNUSED wStreamPool* pool)
 {
 	WINPR_ASSERT(pool);
@@ -103,10 +107,12 @@ static struct s_StreamPoolEntry add_entry(wStream* s)
 
 static inline void StreamPool_Lock(wStreamPool* pool)
 {
-	ispoolvalid(pool);
+	WINPR_ASSERT(pool);
 
 	if (pool->synchronized)
 		EnterCriticalSection(&pool->lock);
+
+	ispoolvalid(pool);
 }
 
 /**
@@ -147,15 +153,14 @@ static BOOL StreamPool_EnsureCapacity(wStreamPool* pool, size_t count, BOOL used
 
 	if (new_cap > 0)
 	{
-		struct s_StreamPoolEntry* new_arr = nullptr;
-
-		if (*cap < *size + count)
-			*cap += count;
-
-		new_arr =
+		struct s_StreamPoolEntry* new_arr =
 		    (struct s_StreamPoolEntry*)realloc(*array, sizeof(struct s_StreamPoolEntry) * new_cap);
+
+		/* On failure neither the block nor its recorded capacity has changed, so report
+		 * whether count more entries fit as it is: yes after a refused shrink, no after a
+		 * refused growth. */
 		if (!new_arr)
-			return FALSE;
+			return (*size + count <= *cap);
 		*cap = new_cap;
 		*array = new_arr;
 	}
@@ -189,13 +194,15 @@ static void StreamPool_ShiftUsed(wStreamPool* pool, size_t index)
  * Adds a used stream to the pool.
  */
 
-static void StreamPool_AddUsed(wStreamPool* pool, wStream* s)
+static BOOL StreamPool_AddUsed(wStreamPool* pool, wStream* s)
 {
 	ispoolvalid(pool);
 
-	StreamPool_EnsureCapacity(pool, 1, TRUE);
+	if (!StreamPool_EnsureCapacity(pool, 1, TRUE))
+		return FALSE;
 	pool->uArray[pool->uSize] = add_entry(s);
 	pool->uSize++;
+	return TRUE;
 }
 
 /**
@@ -247,7 +254,7 @@ static void StreamPool_ShiftAvailable(wStreamPool* pool, size_t index)
 
 wStream* StreamPool_Take(wStreamPool* pool, size_t size)
 {
-	ispoolvalid(pool);
+	WINPR_ASSERT(pool);
 
 	BOOL found = FALSE;
 	size_t foundIndex = 0;
@@ -289,7 +296,11 @@ wStream* StreamPool_Take(wStreamPool* pool, size_t size)
 	{
 		s->pool = pool;
 		s->count = 1;
-		StreamPool_AddUsed(pool, s);
+		if (!StreamPool_AddUsed(pool, s))
+		{
+			Stream_Free(s, s->isAllocatedStream);
+			s = nullptr;
+		}
 	}
 
 out_fail:
@@ -306,7 +317,6 @@ static void StreamPool_Remove(wStreamPool* pool, wStream* s)
 {
 	ispoolvalid(pool);
 
-	StreamPool_EnsureCapacity(pool, 1, FALSE);
 	Stream_EnsureValidity(s);
 	StreamPool_ShrinkToCommonLimit(s);
 	for (size_t x = 0; x < pool->aSize; x++)
@@ -315,15 +325,21 @@ static void StreamPool_Remove(wStreamPool* pool, wStream* s)
 		if (cs == s)
 			return;
 	}
+	StreamPool_RemoveUsed(pool, s);
+
+	/* A stream the available array has no slot for can not be cached, so it is freed here. */
+	if (!StreamPool_EnsureCapacity(pool, 1, FALSE))
+	{
+		Stream_Free(s, s->isAllocatedStream);
+		return;
+	}
 	pool->aArray[(pool->aSize)++] = add_entry(s);
 	ispoolvalid(pool);
-
-	StreamPool_RemoveUsed(pool, s);
 }
 
 static void StreamPool_ReleaseOrReturn(wStreamPool* pool, wStream* s)
 {
-	ispoolvalid(pool);
+	WINPR_ASSERT(pool);
 
 	StreamPool_Lock(pool);
 	StreamPool_Remove(pool, s);
@@ -332,7 +348,7 @@ static void StreamPool_ReleaseOrReturn(wStreamPool* pool, wStream* s)
 
 void StreamPool_Return(wStreamPool* pool, wStream* s)
 {
-	ispoolvalid(pool);
+	WINPR_ASSERT(pool);
 	if (!s)
 		return;
 
@@ -376,7 +392,7 @@ void Stream_Release(wStream* s)
 
 wStream* StreamPool_Find(wStreamPool* pool, const BYTE* ptr)
 {
-	ispoolvalid(pool);
+	WINPR_ASSERT(pool);
 	wStream* s = nullptr;
 
 	StreamPool_Lock(pool);
@@ -404,7 +420,7 @@ wStream* StreamPool_Find(wStreamPool* pool, const BYTE* ptr)
 
 void StreamPool_Clear(wStreamPool* pool)
 {
-	ispoolvalid(pool);
+	WINPR_ASSERT(pool);
 
 	StreamPool_Lock(pool);
 
@@ -433,7 +449,7 @@ void StreamPool_Clear(wStreamPool* pool)
 
 size_t StreamPool_UsedCount(wStreamPool* pool)
 {
-	ispoolvalid(pool);
+	WINPR_ASSERT(pool);
 
 	StreamPool_Lock(pool);
 	size_t usize = pool->uSize;
@@ -496,10 +512,16 @@ void StreamPool_Free(wStreamPool* pool)
 
 char* StreamPool_GetStatistics(wStreamPool* pool, char* buffer, size_t size)
 {
-	ispoolvalid(pool);
+	WINPR_ASSERT(pool);
 
 	if (!buffer || (size < 1))
 		return nullptr;
+
+	/* The counters and the arrays change under the pool's lock: hold it for the whole dump.
+	 * StreamPool_WaitForReturn calls this in a loop exactly while other threads still take and
+	 * return streams, so reading the counters here without the lock races with the writers
+	 * (same locking rule as #14568, fixed for the assert checks in #14576). */
+	StreamPool_Lock(pool);
 
 	size_t used = 0;
 	int offset = _snprintf(buffer, size - 1,
@@ -510,8 +532,6 @@ char* StreamPool_GetStatistics(wStreamPool* pool, char* buffer, size_t size)
 		used += (size_t)offset;
 
 #if defined(WITH_DEBUG_STREAMPOOL)
-	StreamPool_Lock(pool);
-
 	offset = _snprintf(&buffer[used], size - 1 - used, "\n-- dump used array take locations --\n");
 	if ((offset > 0) && ((size_t)offset < size - used))
 		used += (size_t)offset;
@@ -547,15 +567,16 @@ char* StreamPool_GetStatistics(wStreamPool* pool, char* buffer, size_t size)
 			used += (size_t)offset;
 	}
 	free((void*)entry.msg);
-	StreamPool_Unlock(pool);
 #endif
+	StreamPool_Unlock(pool);
+
 	buffer[used] = '\0';
 	return buffer;
 }
 
 BOOL StreamPool_WaitForReturn(wStreamPool* pool, UINT32 timeoutMS)
 {
-	ispoolvalid(pool);
+	WINPR_ASSERT(pool);
 
 	/* HACK: We disconnected the transport above, now wait without a read or write lock until all
 	 * streams in use have been returned to the pool. */

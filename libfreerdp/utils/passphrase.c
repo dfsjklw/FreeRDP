@@ -39,7 +39,12 @@ static char read_chr(FILE* f)
 	char chr;
 	const BOOL isTty = _isatty(_fileno(f));
 	if (isTty)
-		return fgetc(f);
+	{
+		const int rc = fgetc(f);
+		if (rc == EOF)
+			return 0;
+		return (char)rc;
+	}
 	if (fscanf_s(f, "%c", &chr, (UINT32)sizeof(char)) && !feof(f))
 		return chr;
 	return 0;
@@ -109,6 +114,8 @@ const char* freerdp_passphrase_read(rdpContext* context, const char* prompt, cha
 	    CredUICmdLinePromptForCredentialsW(promptW, nullptr, 0, UserNameW, ARRAYSIZE(UserNameW),
 	                                       PasswordW, ARRAYSIZE(PasswordW), &fSave, dwFlags);
 	free(promptW);
+	if (status != NO_ERROR)
+		return nullptr;
 	if (ConvertWCharNToUtf8(PasswordW, ARRAYSIZE(PasswordW), buf, bufsiz) < 0)
 		return nullptr;
 	return buf;
@@ -368,7 +375,7 @@ static const char* freerdp_passphrase_read_askpass(const char* prompt, char* buf
 		buf[strcspn(buf, "\r\n")] = '\0';
 	else
 		buf = nullptr;
-	const int status = pclose(askproc);
+	int status = pclose(askproc);
 	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 		buf = nullptr;
 

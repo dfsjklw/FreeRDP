@@ -51,6 +51,8 @@
 #include "rdpsnd_common.h"
 #include "rdpsnd_main.h"
 
+#define MAX_MESSAGES_QUEUED 1024ull
+
 struct rdpsnd_plugin
 {
 	IWTSPlugin iface;
@@ -443,6 +445,9 @@ static BOOL rdpsnd_ensure_device_is_open(rdpsndPlugin* rdpsnd, UINT16 wFormatNo,
 		BOOL supported = 0;
 		AUDIO_FORMAT deviceFormat = *format;
 
+		/* The device and the decoder are torn down for the new format, so the old state is
+		 * void even if opening fails below: the next wave must open and reset again. */
+		rdpsnd->isOpen = FALSE;
 		IFCALL(rdpsnd->device->Close, rdpsnd->device);
 		supported = IFCALLRESULT(FALSE, rdpsnd->device->FormatSupported, rdpsnd->device, format);
 
@@ -1272,6 +1277,22 @@ UINT rdpsnd_virtual_channel_write(rdpsndPlugin* rdpsnd, wStream* s)
 	return status;
 }
 
+/* Takes ownership of s on success */
+WINPR_ATTR_NODISCARD
+static BOOL rdpsnd_queue_pdu(rdpsndPlugin* rdpsnd, wStream* s)
+{
+	WINPR_ASSERT(rdpsnd);
+
+	while (MessageQueue_Size(rdpsnd->queue) > MAX_MESSAGES_QUEUED)
+	{
+		Sleep(1);
+		if (freerdp_shall_disconnect_context(rdpsnd->rdpcontext))
+			return FALSE;
+	}
+
+	return MessageQueue_Post(rdpsnd->queue, nullptr, 0, s, nullptr);
+}
+
 /**
  * Function description
  *
@@ -1323,7 +1344,7 @@ static UINT rdpsnd_virtual_channel_event_data_received(rdpsndPlugin* plugin, voi
 
 		if (plugin->async)
 		{
-			if (!MessageQueue_Post(plugin->queue, nullptr, 0, plugin->data_in, nullptr))
+			if (!rdpsnd_queue_pdu(plugin, plugin->data_in))
 				return ERROR_INTERNAL_ERROR;
 			plugin->data_in = nullptr;
 		}
@@ -1519,6 +1540,25 @@ static UINT rdpsnd_virtual_channel_event_disconnected(rdpsndPlugin* rdpsnd)
 
 	cleanup_internals(rdpsnd);
 	return error;
+}
+
+/* CHANNEL_EVENT_DETACHED means the session is taken over by another instance:
+ * release the audio hardware so it can be acquired there, but keep the
+ * protocol state. rdpsnd_ensure_device_is_open() lazily reopens the device
+ * once the channel is attached again and new waves arrive. */
+static void rdpsnd_yield_device(rdpsndPlugin* rdpsnd)
+{
+	WINPR_ASSERT(rdpsnd);
+
+	if (rdpsnd->async)
+		EnterCriticalSection(&rdpsnd->asyncLock);
+
+	rdpsnd->isOpen = FALSE;
+	if (rdpsnd->device)
+		IFCALL(rdpsnd->device->Close, rdpsnd->device);
+
+	if (rdpsnd->async)
+		LeaveCriticalSection(&rdpsnd->asyncLock);
 }
 
 static void queue_free(void* obj)
@@ -1719,6 +1759,7 @@ static VOID VCAPITYPE rdpsnd_virtual_channel_init_event_ex(LPVOID lpUserParam, L
 
 		case CHANNEL_EVENT_DETACHED:
 			plugin->attached = FALSE;
+			rdpsnd_yield_device(plugin);
 			break;
 
 		default:
@@ -1859,7 +1900,7 @@ static UINT rdpsnd_on_data_received(IWTSVirtualChannelCallback* pChannelCallback
 
 	if (plugin->async)
 	{
-		if (!MessageQueue_Post(plugin->queue, nullptr, 0, copy, nullptr))
+		if (!rdpsnd_queue_pdu(plugin, copy))
 		{
 			Stream_Release(copy);
 			return ERROR_INTERNAL_ERROR;

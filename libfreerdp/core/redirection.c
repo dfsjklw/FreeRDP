@@ -462,13 +462,14 @@ static BOOL rdp_redirection_read_target_cert_stream(wStream* s, rdpRedirection* 
 
 BOOL rdp_set_target_certificate(rdpSettings* settings, const rdpCertificate* tcert)
 {
-	rdpCertificate* cert = freerdp_certificate_clone(tcert);
-	if (!freerdp_settings_set_pointer(settings, FreeRDP_RedirectionTargetCertificate, cert))
+	const BOOL rc = freerdp_settings_set_pointer_len(settings, FreeRDP_RedirectionTargetCertificate,
+	                                                 tcert, tcert ? 1 : 0);
+	if (!rc)
 		return FALSE;
 
 	BOOL pres = FALSE;
 	size_t length = 0;
-	char* pem = freerdp_certificate_get_pem(cert, &length);
+	char* pem = freerdp_certificate_get_pem(tcert, &length);
 	if (pem && (length <= UINT32_MAX))
 	{
 		pres =

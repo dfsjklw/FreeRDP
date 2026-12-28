@@ -142,7 +142,7 @@ extern "C"
 	{
 		rdpContext context;
 
-		HANDLE thread;
+		HANDLE thread; /* unused since 3.34.2 */
 		BOOL activated;
 		BOOL first_frame;
 		BOOL inLobby;
@@ -189,6 +189,13 @@ extern "C"
 		 *  @since version 3.34.0 */
 		BYTE keysDown[128];
 		DispServerContext* disp; /** @since version 3.34.0 */
+		BOOL channelsHeld; /** no channel data during a resize reactivation, guarded by vcmLock
+		                    *  @since version 3.36.0 */
+		/** the mouse buttons this client pressed and has not released, one bit each: 0 left,
+		 *  1 right, 2 middle (PTR_FLAGS_BUTTON1..3), 3 and 4 the extended buttons
+		 *  (PTR_XFLAGS_BUTTON1, PTR_XFLAGS_BUTTON2)
+		 *  @since version 3.36.0 */
+		BYTE buttonsDown;
 	};
 
 	struct rdp_shadow_server
@@ -209,6 +216,8 @@ extern "C"
 		BOOL mayInteract;
 		BOOL shareSubRect;
 		BOOL authentication;
+		/** the explicitly selected monitor, or UINT32_MAX to let a capable
+		 *  subsystem share its virtual screen */
 		UINT32 selectedMonitor;
 		RECTANGLE_16 subRect;
 
@@ -252,6 +261,10 @@ extern "C"
 #else
 	    UINT32 reservedHEVC[2];
 #endif
+		UINT32 maxFrameRate; /** @since version 3.35.0 */
+		/** how many clients hold each button of rdpShadowClient::buttonsDown, guarded by lock
+		 *  @since version 3.36.0 */
+		UINT16 buttonsHeld[5];
 	};
 
 	struct rdp_shadow_surface
@@ -293,6 +306,9 @@ extern "C"
 		UINT32 selectedMonitor;
 		MONITOR_DEF monitors[16];
 		MONITOR_DEF virtualScreen;
+		/** the surface spans virtualScreen, not only selectedMonitor
+		 *  @since version 3.35.0 */
+		BOOL useVirtualScreen;
 
 		/* This event indicates that we have graphic change */
 		/* such as screen update and resize. It should not be */

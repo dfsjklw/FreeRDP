@@ -529,12 +529,10 @@ static int rpc_channel_rpch_init(RpcClient* client, RpcChannel* channel, const c
 	if (!channel->auth)
 		return -1;
 
-	channel->http = http_context_new();
-
-	if (!channel->http)
+	if (!client->http)
 		return -1;
 
-	http = channel->http;
+	http = client->http;
 
 	{
 		if (!http_context_set_pragma(http, "ResourceTypeUuid=44e265dd-7daf-42cd-8560-3cdb6e7a2729"))
@@ -608,7 +606,6 @@ void rpc_channel_free(RpcChannel* channel)
 		return;
 
 	credssp_auth_free(channel->auth);
-	http_context_free(channel->http);
 	freerdp_tls_free(channel->tls);
 	free(channel);
 }
@@ -809,23 +806,21 @@ static int rpc_out_channel_connect(RpcOutChannel* outChannel, UINT32 timeout)
 	return 1;
 }
 
-int rpc_out_channel_replacement_connect(RpcOutChannel* outChannel, uint32_t timeout)
+BOOL rpc_out_channel_replacement_connect(RpcOutChannel* outChannel, uint32_t timeout)
 {
-	rdpContext* context = nullptr;
-
 	if (!outChannel || !outChannel->common.client || !outChannel->common.client->context)
-		return -1;
+		return FALSE;
 
-	context = outChannel->common.client->context;
+	rdpContext* context = outChannel->common.client->context;
 
 	/* Connect OUT Channel */
 
 	if (!rpc_channel_tls_connect(&outChannel->common, timeout))
-		return -1;
+		return FALSE;
 
 	rpc_out_channel_transition_to_state(outChannel, CLIENT_OUT_CHANNEL_STATE_CONNECTED);
 
-	if (!rpc_ncacn_http_auth_init(context, (RpcChannel*)outChannel))
+	if (!rpc_ncacn_http_auth_init(context, &outChannel->common))
 		return FALSE;
 
 	/* Send OUT Channel Request */
@@ -837,8 +832,7 @@ int rpc_out_channel_replacement_connect(RpcOutChannel* outChannel, uint32_t time
 		return FALSE;
 	}
 
-	rpc_out_channel_transition_to_state(outChannel, CLIENT_OUT_CHANNEL_STATE_SECURITY);
-	return 1;
+	return rpc_out_channel_transition_to_state(outChannel, CLIENT_OUT_CHANNEL_STATE_SECURITY);
 }
 
 BOOL rpc_connect(rdpRpc* rpc, UINT32 timeout)

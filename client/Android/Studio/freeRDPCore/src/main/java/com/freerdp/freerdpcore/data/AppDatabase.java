@@ -33,7 +33,7 @@ import net.zetetic.database.sqlcipher.SupportOpenHelperFactory;
           exportSchema = false)
 public abstract class AppDatabase extends RoomDatabase
 {
-	static final int DB_VERSION = 19;
+	public static final int DB_VERSION = 19;
 	private static final String DB_NAME = "bookmarks.db";
 
 	static
@@ -181,6 +181,8 @@ public abstract class AppDatabase extends RoomDatabase
 			db.execSQL(
 			    "ALTER TABLE 'bookmarks' ADD 'perf_gfx_progressive' INTEGER NOT NULL DEFAULT false;");
 			db.execSQL("ALTER TABLE 'bookmarks' ADD 'perf_video' INTEGER NOT NULL DEFAULT false;");
+			db.execSQL(
+			    "ALTER TABLE 'bookmarks' ADD 'redirect_clipboard' INTEGER NOT NULL DEFAULT true;");
 		}
 	};
 

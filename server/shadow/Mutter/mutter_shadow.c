@@ -1343,6 +1343,23 @@ static void mutter_on_process(void* data)
 		const BYTE* src = (const BYTE*)d->data + d->chunk->offset;
 		const UINT32 stride = (d->chunk->stride > 0) ? (UINT32)d->chunk->stride : mutter->width * 4;
 
+		/* the picture is read at the stream's size: a buffer that is smaller (one of the old
+		 * size, still queued when the stream grew) is skipped, and the next one goes whole */
+		const size_t need = (mutter->height == 0)
+		                        ? 0
+		                        : (size_t)stride * (mutter->height - 1) + 4ull * mutter->width;
+		if ((stride < 4ull * mutter->width) || (d->chunk->offset > d->maxsize) ||
+		    (d->chunk->size < need) || (d->maxsize - d->chunk->offset < need))
+		{
+			WLog_DBG(TAG,
+			         "a buffer of %" PRIu32 " bytes (stride %" PRIu32 ") is smaller than %" PRIu32
+			         "x%" PRIu32 ", skipped",
+			         d->chunk->size, stride, mutter->width, mutter->height);
+			mutter->fullPaint = TRUE;
+			(void)pw_stream_queue_buffer(mutter->stream, pb);
+			continue;
+		}
+
 		EnterCriticalSection(&surface->lock);
 		struct spa_meta* dm = spa_buffer_find_meta(buf, SPA_META_VideoDamage);
 		if (!dm || mutter->fullPaint)
@@ -1799,6 +1816,32 @@ static void mutter_audio_follow_clients(mutterShadowSubsystem* mutter)
 /* libei                                                                     */
 /* ------------------------------------------------------------------------ */
 
+/* a libei device and its regions, at debug level */
+static void mutter_log_ei_device(const char* what, struct ei_device* dev)
+{
+	if (!dev || !WLog_IsLevelActive(WLog_Get(TAG), WLOG_DEBUG))
+		return;
+	char regions[512] = WINPR_C_ARRAY_INIT;
+	size_t used = 0;
+	for (size_t index = 0; used < sizeof(regions) - 64; index++)
+	{
+		struct ei_region* r = ei_device_get_region(dev, index);
+		if (!r)
+			break;
+		const char* id = ei_region_get_mapping_id(r);
+		const int n =
+		    _snprintf(&regions[used], sizeof(regions) - used,
+		              "%s[%.8s %" PRIu32 ",%" PRIu32 " %" PRIu32 "x%" PRIu32 "]", index ? " " : "",
+		              id ? id : "-", ei_region_get_x(r), ei_region_get_y(r), ei_region_get_width(r),
+		              ei_region_get_height(r));
+		if (n < 0)
+			break;
+		used += (size_t)n;
+	}
+	WLog_DBG(TAG, "libei %s %p '%s': %s", what, (void*)dev, ei_device_get_name(dev),
+	         used ? regions : "no regions");
+}
+
 /* under eiLock */
 static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 {
@@ -1813,6 +1856,19 @@ static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 
 		switch (ei_event_get_type(e))
 		{
+			case EI_EVENT_DEVICE_ADDED:
+			case EI_EVENT_DEVICE_RESUMED:
+			case EI_EVENT_DEVICE_PAUSED:
+			case EI_EVENT_DEVICE_REMOVED:
+				if (dev && ei_device_has_capability(dev, EI_DEVICE_CAP_POINTER_ABSOLUTE))
+					mutter_log_ei_device(ei_event_type_to_string(ei_event_get_type(e)), dev);
+				break;
+			default:
+				break;
+		}
+
+		switch (ei_event_get_type(e))
+		{
 			case EI_EVENT_SEAT_ADDED:
 				ei_seat_bind_capabilities(ei_event_get_seat(e), EI_DEVICE_CAP_POINTER_ABSOLUTE,
 				                          EI_DEVICE_CAP_KEYBOARD, EI_DEVICE_CAP_BUTTON,
@@ -1824,9 +1880,15 @@ static void mutter_process_ei_events(mutterShadowSubsystem* mutter)
 					mutter->keyboard = ei_device_ref(dev);
 					WLog_DBG(TAG, "libei keyboard '%s'", ei_device_get_name(dev));
 				}
+				/* Mutter gives a new pointer when the monitors change, with their regions; the
+				 * older one may still be there, and GNOME clamps what it sends to the old layout
+				 * (a move to the second monitor stopped at the first one's edge) */
 				if (ei_device_has_capability(dev, EI_DEVICE_CAP_POINTER_ABSOLUTE) &&
-				    !mutter->pointer)
+				    (dev != mutter->pointer))
 				{
+					if (mutter->pointer)
+						mutter->pointer = ei_device_unref(mutter->pointer);
+					mutter->pointerReady = FALSE;
 					mutter->pointer = ei_device_ref(dev);
 					WLog_DBG(TAG, "libei pointer '%s'", ei_device_get_name(dev));
 				}
@@ -2004,9 +2066,9 @@ static void mutter_pointer_move(mutterShadowSubsystem* mutter, UINT16 x, UINT16 
 		py = ei_region_get_y(region) + (double)y * ei_region_get_height(region) / mutter->height;
 	}
 	WLog_VRB(TAG,
-	         "pointer %" PRIu16 ",%" PRIu16 " -> %.1f,%.1f (region %s %" PRIu32 ",%" PRIu32
+	         "pointer %" PRIu16 ",%" PRIu16 " -> %.1f,%.1f on %p (region %s %" PRIu32 ",%" PRIu32
 	         " %" PRIu32 "x%" PRIu32 ")",
-	         x, y, px, py,
+	         x, y, px, py, (void*)mutter->pointer,
 	         region ? (ei_region_get_mapping_id(region) ? ei_region_get_mapping_id(region) : "-")
 	                : "none",
 	         region ? ei_region_get_x(region) : 0, region ? ei_region_get_y(region) : 0,
@@ -2836,9 +2898,23 @@ static void mutter_unlock_screen(mutterShadowSubsystem* mutter)
 	}
 	if (rc < 0)
 	{
+		/* GNOME Shell makes its screen shield (org.gnome.Shell.ScreenShield, which
+		 * org.gnome.ScreenSaver forwards to) only with GDM on the system bus (gnome-shell
+		 * js/ui/main.js, LoginManager.canLock()): without GDM nothing can lock, so there is
+		 * nothing to unlock. Said once at INFO, then at DEBUG: no warning on every login. */
+		const BOOL noShield = sd_bus_error_has_name(&err, SD_BUS_ERROR_SERVICE_UNKNOWN) ||
+		                      (err.message && strstr(err.message, "org.gnome.Shell.ScreenShield"));
 		char buffer[128] = WINPR_C_ARRAY_INIT;
-		WLog_WARN(TAG, "the screen stays as it is: %s",
-		          err.message ? err.message : winpr_strerror(-rc, buffer, sizeof(buffer)));
+		const char* why = err.message ? err.message : winpr_strerror(-rc, buffer, sizeof(buffer));
+		if (noShield && !mutter->noShieldSaid)
+		{
+			WLog_INFO(TAG, "this GNOME can't lock (no GDM): nothing to unlock (%s)", why);
+			mutter->noShieldSaid = TRUE;
+		}
+		else if (noShield)
+			WLog_DBG(TAG, "this GNOME can't lock (no GDM): nothing to unlock");
+		else
+			WLog_WARN(TAG, "the screen stays as it is: %s", why);
 	}
 	sd_bus_error_free(&err);
 }
@@ -3401,8 +3477,10 @@ static void mutter_shadow_client_disconnect(rdpShadowSubsystem* subsystem, rdpSh
 	mutterShadowSubsystem* mutter = (mutterShadowSubsystem*)subsystem;
 	WINPR_ASSERT(mutter);
 
-	(void)InterlockedCompareExchangePointer(&mutter->sizeClient, nullptr, client);
-	(void)InterlockedDecrement(&mutter->clients);
+	const void* old = InterlockedCompareExchangePointer(&mutter->sizeClient, nullptr, client);
+	WINPR_UNUSED(old);
+	const LONG clients = InterlockedDecrement(&mutter->clients);
+	WINPR_UNUSED(clients);
 	(void)SetEvent(mutter->clientsEvent);
 }
 

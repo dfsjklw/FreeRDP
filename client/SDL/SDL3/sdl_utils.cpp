@@ -295,7 +295,7 @@ namespace sdl::utils
 			EV_CASE_STR(SDL_EVENT_PINCH_UPDATE);
 			EV_CASE_STR(SDL_EVENT_PINCH_END);
 #endif
-#if SDL_VERSION_ATLEAST(3, 4, 22)
+#if SDL_VERSION_ATLEAST(3, 5, 0)
 			EV_CASE_STR(SDL_EVENT_WINDOW_SETTINGS_CHANGED);
 			EV_CASE_STR(SDL_EVENT_GAMEPAD_CAPSENSE_TOUCH);
 			EV_CASE_STR(SDL_EVENT_GAMEPAD_CAPSENSE_RELEASE);
@@ -504,6 +504,24 @@ namespace sdl::utils
 		return isVideoDriver("x11");
 	}
 
+	bool isTilingCompositor()
+	{
+		/* XDG_CURRENT_DESKTOP can be a colon-separated list (e.g. "sway:wlroots"). */
+		for (const char* name : { "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP" })
+		{
+			const char* value = SDL_getenv(name);
+			if (!value)
+				continue;
+			for (const char* desktop :
+			     { "sway", "Sway", "Hyprland", "hyprland", "river", "wlroots" })
+			{
+				if (strstr(value, desktop))
+					return true;
+			}
+		}
+		return false;
+	}
+
 	bool isWindowsDriver()
 	{
 		return isVideoDriver("windows");
@@ -575,6 +593,7 @@ namespace sdl::error
 	static const struct sdl_exitCode_map_t sdl_exitCode_map[] = {
 		ENTRY(FREERDP_ERROR_SUCCESS, SUCCESS), ENTRY(ERRINFO_RPC_INITIATED_DISCONNECT, DISCONNECT),
 		ENTRY(ERRINFO_RPC_INITIATED_LOGOFF, LOGOFF), ENTRY(ERRINFO_IDLE_TIMEOUT, IDLE_TIMEOUT),
+		ENTRY(ERRINFO_IDLE_SESSION_LIMIT, IDLE_TIMEOUT),
 		ENTRY(ERRINFO_LOGON_TIMEOUT, LOGON_TIMEOUT),
 		ENTRY(ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION, CONN_REPLACED),
 		ENTRY(ERRINFO_OUT_OF_MEMORY, OUT_OF_MEMORY),
@@ -584,6 +603,13 @@ namespace sdl::error
 		ENTRY(ERRINFO_SERVER_FRESH_CREDENTIALS_REQUIRED, FRESH_CREDENTIALS_REQUIRED),
 		ENTRY(ERRINFO_RPC_INITIATED_DISCONNECT_BY_USER, DISCONNECT_BY_USER),
 		ENTRY(ERRINFO_LOGOFF_BY_USER, DISCONNECT_BY_USER), ENTRY(FREERDP_ERROR_NONE, UNKNOWN),
+		/* Server shutting down / rebooting ends the session on purpose ([MS-RDPBCGR]
+		 * 2.2.5.1.1); exit silently like a logoff instead of a CONN_FAILED dialog.
+		 * Keep shutdown and reboot distinct exit codes so a supervising wrapper
+		 * (e.g. winvm) can tell a final shutdown from a reboot it should follow
+		 * by waiting for the RDP listener to return and reconnecting. */
+		ENTRY(ERRINFO_SERVER_SHUTDOWN, SERVER_SHUTDOWN),
+		ENTRY(ERRINFO_SERVER_REBOOT, SERVER_REBOOT),
 
 		/* section 16-31: license error set */
 		ENTRY(ERRINFO_LICENSE_INTERNAL, LICENSE_INTERNAL),

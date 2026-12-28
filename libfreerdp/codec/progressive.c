@@ -95,48 +95,37 @@ static inline void progressive_rfx_quant_add(const RFX_COMPONENT_CODEC_QUANT* WI
 }
 
 WINPR_ATTR_NODISCARD
+static inline BOOL progressive_rfx_quant_lsub_val(BYTE* WINPR_RESTRICT q, int val)
+{
+	WINPR_ASSERT(q);
+	if ((val < 0) || (*q < val))
+		return FALSE;
+	*q = WINPR_ASSERTING_INT_CAST(BYTE, *q - val);
+	return TRUE;
+}
+
+WINPR_ATTR_NODISCARD
 static inline BOOL progressive_rfx_quant_lsub(RFX_COMPONENT_CODEC_QUANT* WINPR_RESTRICT q, int val)
 {
-	if (q->HL1 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HL1, val)) /* HL1 */
 		return FALSE;
-	q->HL1 -= val; /* HL1 */
-
-	if (q->LH1 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->LH1, val)) /* LH1 */
 		return FALSE;
-	q->LH1 -= val; /* LH1 */
-
-	if (q->HH1 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HH1, val)) /* HH1 */
 		return FALSE;
-	q->HH1 -= val; /* HH1 */
-
-	if (q->HL2 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HL2, val)) /* HL2 */
 		return FALSE;
-	q->HL2 -= val; /* HL2 */
-
-	if (q->LH2 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->LH2, val)) /* LH2 */
 		return FALSE;
-	q->LH2 -= val; /* LH2 */
-
-	if (q->HH2 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HH2, val)) /* HH2 */
 		return FALSE;
-	q->HH2 -= val; /* HH2 */
-
-	if (q->HL3 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HL3, val)) /* HL3 */
 		return FALSE;
-	q->HL3 -= val; /* HL3 */
-
-	if (q->LH3 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->LH3, val)) /* LH3 */
 		return FALSE;
-	q->LH3 -= val; /* LH3 */
-
-	if (q->HH3 < val)
+	if (!progressive_rfx_quant_lsub_val(&q->HH3, val)) /* HH3 */
 		return FALSE;
-	q->HH3 -= val; /* HH3 */
-
-	if (q->LL3 < val)
-		return FALSE;
-	q->LL3 -= val; /* LL3 */
-	return TRUE;
+	return progressive_rfx_quant_lsub_val(&q->LL3, val); /* LL3 */
 }
 
 WINPR_ATTR_NODISCARD
@@ -2373,6 +2362,31 @@ static inline SSIZE_T progressive_parse_block(PROGRESSIVE_CONTEXT* WINPR_RESTRIC
 	return rc;
 }
 
+/**
+ * [MS-RDPEGFX] 2.2.4.2.1.5: RFX_PROGRESSIVE_REGION entries of the same frame can share tiles,
+ * where the frame is bracketed by RDPGFX_START_FRAME_PDU / RDPGFX_END_FRAME_PDU and may span
+ * multiple RDPGFX_WIRE_TO_SURFACE_PDU_2. The list of updated tiles therefore lives for one
+ * RDPGFX frame. A tile is marked dirty while it is on the list, so it is listed only once.
+ */
+static void
+progressive_surface_clear_updated_tiles(PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface)
+{
+	WINPR_ASSERT(surface);
+
+	for (UINT32 i = 0; i < surface->numUpdatedTiles; i++)
+	{
+		WINPR_ASSERT(surface->updatedTileIndices);
+		const UINT32 index = surface->updatedTileIndices[i];
+
+		WINPR_ASSERT(index < surface->tilesSize);
+		RFX_PROGRESSIVE_TILE* tile = surface->tiles[index];
+		if (tile)
+			tile->dirty = FALSE;
+	}
+
+	surface->numUpdatedTiles = 0;
+}
+
 WINPR_ATTR_NODISCARD
 static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
                                 PROGRESSIVE_SURFACE_CONTEXT* WINPR_RESTRICT surface,
@@ -2464,16 +2478,14 @@ static inline BOOL update_tiles(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
 			    progressive->format, tile->stride, nXSrc, nYSrc, nullptr, FREERDP_KEEP_DST_ALPHA);
 			if (!res)
 				goto loop_end;
+
+			if (invalidRegion)
+			{
+				if (!region16_union_rect(invalidRegion, invalidRegion, rect))
+					goto loop_end;
+			}
 		}
 
-		if (invalidRegion)
-		{
-			const RECTANGLE_16* damage = region16_extents(&updateRegion);
-			if (!region16_union_rect(invalidRegion, invalidRegion, damage))
-				goto loop_end;
-		}
-
-		tile->dirty = FALSE;
 		success = TRUE;
 
 	loop_end:
@@ -2513,7 +2525,7 @@ INT32 progressive_decompress(PROGRESSIVE_CONTEXT* WINPR_RESTRICT progressive,
 	if (surface->frameId != frameId)
 	{
 		surface->frameId = frameId;
-		surface->numUpdatedTiles = 0;
+		progressive_surface_clear_updated_tiles(surface);
 	}
 
 	wStream ss = WINPR_C_ARRAY_INIT;

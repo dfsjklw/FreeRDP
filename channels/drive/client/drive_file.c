@@ -287,11 +287,10 @@ static BOOL drive_file_init(DRIVE_FILE* file)
 		if (errorMessageID != 0)
 		{
 			LPSTR messageBuffer = nullptr;
-			size_t size =
-			    FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
-			                       FORMAT_MESSAGE_IGNORE_INSERTS,
-			                   nullptr, errorMessageID, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-			                   (LPSTR)&messageBuffer, 0, nullptr);
+			(void)FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+			                         FORMAT_MESSAGE_IGNORE_INSERTS,
+			                     nullptr, errorMessageID, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+			                     (LPSTR)&messageBuffer, 0, nullptr);
 			char fullpath[MAX_PATH] = WINPR_C_ARRAY_INIT;
 			(void)ConvertWCharToUtf8(file->fullpath, fullpath, sizeof(fullpath));
 			WLog_ERR(TAG, "Error in drive_file_init: %s %s", messageBuffer, fullpath);
@@ -372,7 +371,11 @@ BOOL drive_file_free(DRIVE_FILE* file)
 	{
 		if (file->is_dir)
 		{
-			if (!winpr_RemoveDirectory_RecursiveW(file->fullpath))
+			if (_wcscmp(file->basepath, file->fullpath) == 0)
+			{
+				WLog_DBG(TAG, "Not deleting shared root folder, ignoring.");
+			}
+			else if (!winpr_RemoveDirectory_RecursiveW(file->fullpath))
 				goto fail;
 		}
 		else if (!DeleteFileW(file->fullpath))
@@ -814,7 +817,7 @@ static BOOL drive_file_set_disposition_information(DRIVE_FILE* file, UINT32 Leng
 		}
 	}
 
-	file->delete_pending = delete_pending;
+	file->delete_pending = (delete_pending != 0);
 	return TRUE;
 }
 
@@ -1059,6 +1062,16 @@ BOOL drive_file_query_directory(DRIVE_FILE* file, UINT32 FsInformationClass, BYT
 		/* release search handle */
 		if (file->find_handle != INVALID_HANDLE_VALUE)
 			FindClose(file->find_handle);
+		file->find_handle = INVALID_HANDLE_VALUE;
+
+		/* The search pattern must be part of the path sent by the server. Without a path the
+		 * base path itself would be the search expression and its parent would be searched. */
+		if (PathWCharLength == 0)
+		{
+			WLog_WARN(TAG, "[rdpdr] received directory query without path from server, aborting!");
+			SetLastError(ERROR_INVALID_NAME);
+			goto out_fail;
+		}
 
 		ent_path = drive_file_combine_fullpath(file->basepath, path, PathWCharLength);
 		/* open new search handle and retrieve the first entry */

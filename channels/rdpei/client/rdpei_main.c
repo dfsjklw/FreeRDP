@@ -172,8 +172,8 @@ static UINT rdpei_add_frame(RdpeiClientContext* context)
 	for (UINT16 i = 0; i < rdpei->maxTouchContacts; i++)
 	{
 		const RDPINPUT_CONTACT_POINT* contactPoint = &rdpei->contactPoints[i];
-		if (contactPoint->dirty ||
-		    (contactPoint->active && (contactPoint->data.contactFlags & RDPINPUT_CONTACT_FLAG_DOWN)))
+		if (contactPoint->dirty || (contactPoint->active &&
+		                            (contactPoint->data.contactFlags & RDPINPUT_CONTACT_FLAG_DOWN)))
 		{
 			hasUpdate = TRUE;
 			break;

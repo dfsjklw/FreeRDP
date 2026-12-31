@@ -279,9 +279,8 @@ public class SessionActivity extends AppCompatActivity
 				    boolean keyboardVisible =
 				        (extKeyboard != null && extKeyboard.getVisibility() == View.VISIBLE) ||
 				        (inputManager != null && inputManager.isSoftInputActive());
-				    if (sessionView != null &&
-				        (!keyboardVisible || !sessionView.hasViewport() ||
-				         screen_width != lastViewportWidth))
+				    if (sessionView != null && (!keyboardVisible || !sessionView.hasViewport() ||
+				                                screen_width != lastViewportWidth))
 				    {
 					    if (screen_width > 0)
 						    lastViewportWidth = screen_width;

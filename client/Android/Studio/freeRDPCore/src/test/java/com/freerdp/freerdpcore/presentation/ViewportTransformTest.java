@@ -107,7 +107,8 @@ public class ViewportTransformTest
 
 	@Test public void zoomScrollDeltaPinsFocusPoint()
 	{
-		// Case 1: transitioning from letterboxed (oldOffset > 0) to filling viewport (newOffset = 0)
+		// Case 1: transitioning from letterboxed (oldOffset > 0) to filling viewport (newOffset =
+		// 0)
 		final float oldScroll = 0.0f;
 		final float focus = 1280.0f;
 		final float oldScale = 1.0f;

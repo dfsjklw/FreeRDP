@@ -339,10 +339,10 @@ public class SessionInputManager
 		View container = scrollView.getChildCount() > 0 ? scrollView.getChildAt(0) : sessionView;
 		// the picture may be scaled to fit the screen and centred inside the session view
 		final float scale = sessionView.getDisplayedScale();
-		final float viewX = x - container.getLeft() + scrollView.getScrollX() -
-		                    sessionView.getDisplayOffsetX();
-		final float viewY = y - container.getTop() + scrollView.getScrollY() -
-		                    sessionView.getDisplayOffsetY();
+		final float viewX =
+		    x - container.getLeft() + scrollView.getScrollX() - sessionView.getDisplayOffsetX();
+		final float viewY =
+		    y - container.getTop() + scrollView.getScrollY() - sessionView.getDisplayOffsetY();
 		int mappedX = (int)(viewX / scale);
 		int mappedY = (int)(viewY / scale);
 		if (bitmap != null)

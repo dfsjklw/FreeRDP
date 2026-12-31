@@ -662,7 +662,7 @@ public class LibFreeRDP
 
 	// Forwards one native touch contact event (flags = TOUCH_FLAG_*).
 	public static boolean sendTouchEvent(long inst, int flags, int contactId, int pressure, int x,
-	                                    int y)
+	                                     int y)
 	{
 		return freerdp_send_touch_event(inst, flags, contactId, pressure, x, y);
 	}
